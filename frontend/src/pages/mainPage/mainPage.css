@@ -1,0 +1,23 @@
+.main-layout {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  height: 100%;
+}
+
+.main-content { min-width: 0; height: 100%; }
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  color: var(--slate);
+}
+
+@media (max-width: 768px) {
+  .main-layout { grid-template-columns: 1fr; }
+  .main-layout:not(.has-chat) .main-content { display: none; }
+  .main-layout.has-chat .sidebar { display: none; }
+}

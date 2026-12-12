@@ -1,0 +1,24 @@
+.message {
+  max-width: min(520px, 80%);
+  padding: 8px 12px 6px;
+  border-radius: 16px;
+}
+
+.message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.message time { display: block; margin-top: 2px; font-size: 12px; opacity: 0.7; }
+
+.message.sent {
+  align-self: flex-end;
+  color: #fff;
+  background: var(--cobalt);
+  border-bottom-right-radius: 4px;
+}
+.message.sent time { text-align: right; }
+
+.message.received {
+  align-self: flex-start;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-bottom-left-radius: 4px;
+}
