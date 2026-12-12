@@ -7,9 +7,7 @@ from backend.services.auth.jwt import decode_access_token
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    db: AsyncSession = Depends(get_db)) -> User:
+async def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme), db: AsyncSession = Depends(get_db)):
     user_id = decode_access_token(credentials.credentials) if credentials else None
     user = await db.get(User, user_id) if user_id else None
     if user is None:

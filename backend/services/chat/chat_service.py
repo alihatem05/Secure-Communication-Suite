@@ -4,15 +4,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.models import Conversation, Message, User
 from backend.schemas.auth import UserOut
 from backend.schemas.chat import ConversationDetail, ConversationOut, MessageOut
-from backend.services.security.provider import get_security_provider
 
 
-def _message_out(message: Message, conversation: Conversation) -> MessageOut:
-    recipient = conversation.other_participant(message.sender_id)
-    content = get_security_provider().unprotect_message(
-        message.message_content, sender_id=message.sender_id, recipient_id=recipient.id
+def _message_out(message: Message) -> MessageOut:
+    return MessageOut(
+        id=message.id,
+        sender_id=message.sender_id,
+        content=message.message_content,
+        created_at=message.created_at,
     )
-    return MessageOut(id=message.id, sender_id=message.sender_id, content=content, created_at=message.created_at)
 
 
 def _conversation_out(conversation: Conversation, user_id: uuid.UUID) -> ConversationOut:
@@ -45,7 +45,6 @@ async def list_conversations(db: AsyncSession, user: User) -> list[ConversationO
 
 
 async def get_user_conversation(db: AsyncSession, conversation_id: uuid.UUID, user: User) -> Conversation | None:
-    """Returns the conversation only if `user` is a participant."""
     result = await db.execute(
         select(Conversation).where(
             Conversation.id == conversation_id,
@@ -60,16 +59,11 @@ async def get_conversation_detail(db: AsyncSession, conversation: Conversation, 
         select(Message).where(Message.conversation_id == conversation.id).order_by(Message.created_at)
     )
     base = _conversation_out(conversation, user.id)
-    return ConversationDetail(
-        **base.model_dump(),
-        messages=[_message_out(m, conversation) for m in result.scalars().all()],
-    )
+    return ConversationDetail(**base.model_dump(), messages=[_message_out(m) for m in result.scalars().all()])
 
 
 async def send_message(db: AsyncSession, conversation: Conversation, sender: User, content: str) -> MessageOut:
-    recipient = conversation.other_participant(sender.id)
-    payload = get_security_provider().protect_message(content, sender_id=sender.id, recipient_id=recipient.id)
-    message = Message(conversation_id=conversation.id, sender_id=sender.id, message_content=payload)
+    message = Message(conversation_id=conversation.id, sender_id=sender.id, message_content=content)
     db.add(message)
     await db.commit()
-    return _message_out(message, conversation)
+    return _message_out(message)
