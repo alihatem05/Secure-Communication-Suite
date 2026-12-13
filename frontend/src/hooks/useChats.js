@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getConversation, getConversations, sendMessage } from "../api/chatApi";
 
-const POLL_INTERVAL_MS = 3000; // simple polling instead of WebSockets
+const POLL_INTERVAL_MS = 3000;
 
 export const useConversations = () =>
   useQuery({ queryKey: ["chats"], queryFn: getConversations });
