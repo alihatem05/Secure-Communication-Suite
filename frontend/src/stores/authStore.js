@@ -9,6 +9,6 @@ export const useAuthStore = create(
       login: (token, user) => set({ token, user }),
       logout: () => set({ token: null, user: null }),
     }),
-    { name: "auth-storage" }
+    { name: "scs-auth-storage" }
   )
 );

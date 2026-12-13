@@ -1,0 +1,25 @@
+INSERT INTO conversations (
+    participant_1_id,
+    participant_2_id,
+    id,
+    created_at
+)
+VALUES
+    (
+        '4ba5f8fd-d9f2-4d2a-82b8-31317585d3d6',
+        'd48a9b46-3b68-46ae-bc54-32ebb2cce0b5',
+        '57e4f215-b3fe-491e-abd8-11bd36a62a8e',
+        CURRENT_TIMESTAMP
+    ),
+    (
+        '4ba5f8fd-d9f2-4d2a-82b8-31317585d3d6',
+        '490144e1-9c84-46d6-a630-deb888494b85',
+        '022d26d4-3ceb-4b28-a73c-e2af8d288328',
+        CURRENT_TIMESTAMP
+    ),
+    (
+        'd48a9b46-3b68-46ae-bc54-32ebb2cce0b5',
+        '490144e1-9c84-46d6-a630-deb888494b85',
+        '4aba88e0-cc96-4bae-88be-f31b1c43ff47',
+        CURRENT_TIMESTAMP
+    );
