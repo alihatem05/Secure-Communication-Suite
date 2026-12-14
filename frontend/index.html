@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101522">
+    <title>Simple Chat</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <main class="chat-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">PEER-TO-PEER CHAT</p>
+          <h1>Simple Chat</h1>
+        </div>
+        <span id="service-name" class="service-pill">Connecting...</span>
+      </header>
+
+      <section class="settings panel" aria-label="Chat settings">
+        <label>
+          Your name
+          <input id="sender" maxlength="40" autocomplete="nickname" required>
+        </label>
+        <label>
+          Other user's server URL
+          <input id="peer-url" type="url" placeholder="http://127.0.0.1:8001" required>
+        </label>
+      </section>
+
+      <section class="conversation panel" aria-label="Conversation">
+        <div class="conversation-heading">
+          <div>
+            <p class="eyebrow">MESSAGES</p>
+            <h2>Your conversation</h2>
+          </div>
+          <span id="connection-status" class="connection-status">Loading messages...</span>
+        </div>
+        <ol id="messages" class="messages" aria-live="polite"></ol>
+        <p id="empty-state" class="empty-state">No messages yet. Send a message to get started.</p>
+      </section>
+
+      <form id="message-form" class="composer panel">
+        <label class="sr-only" for="message-text">Message</label>
+        <textarea id="message-text" rows="2" maxlength="2000" placeholder="Write a message..." required></textarea>
+        <button id="send-button" type="submit">Send message</button>
+      </form>
+      <p id="delivery-status" class="delivery-status" role="status"></p>
+      <p class="notice">Messages are plain text and kept in memory only. Do not use this app for private or sensitive conversations.</p>
+    </main>
+  </body>
+</html>
