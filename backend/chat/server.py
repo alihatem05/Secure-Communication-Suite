@@ -1,13 +1,11 @@
 import argparse
-
 import uvicorn
-
-from backend.common import create_app
+from backend.chat.common import create_app
 
 app = create_app("Server")
 
 
-def main() -> None:
+def main():
     parser = argparse.ArgumentParser(description="Run the chat server and its web UI.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)

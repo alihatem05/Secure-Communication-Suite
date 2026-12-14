@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from backend.common import create_app
+from backend.chat.common import create_app
 
 
 def test_chat_ui_and_server_identity():

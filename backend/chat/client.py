@@ -1,8 +1,6 @@
 import argparse
-
 import uvicorn
-
-from backend.common import create_app
+from backend.chat.common import create_app
 
 app = create_app("Client")
 

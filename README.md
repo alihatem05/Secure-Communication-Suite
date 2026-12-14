@@ -15,11 +15,11 @@ py -m pip install -r backend\requirements.txt
 In separate terminals, start each service:
 
 ```powershell
-py -m backend.server
+py -m backend.chat.server
 ```
 
 ```powershell
-py -m backend.client
+py -m backend.chat.client
 ```
 
 Open `http://127.0.0.1:8000` and `http://127.0.0.1:8001` in separate browser tabs. In each tab, enter the other service's URL in **Other user's server URL**. Set a name and send messages; the receiving tab updates automatically.

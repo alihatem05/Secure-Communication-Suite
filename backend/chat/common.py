@@ -1,22 +1,13 @@
 from collections import deque
-from datetime import datetime
 from pathlib import Path
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from backend.chat.schemas.chat_message import ChatMessage
 
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
 MAX_MESSAGES = 500
-
-
-class ChatMessage(BaseModel):
-    id: str = Field(min_length=1, max_length=100)
-    sender: str = Field(min_length=1, max_length=40)
-    text: str = Field(min_length=1, max_length=2000)
-    timestamp: datetime
 
 
 def create_app(name: str) -> FastAPI:
