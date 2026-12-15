@@ -1,0 +1,93 @@
+:root {
+  --ink: #101522;
+  --paper: #ffffff;
+  --line: #d5d9e3;
+  --accent: #3b5bdb;
+  --danger: #c92a2a;
+  --font-display: Georgia, "Times New Roman", serif;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+}
+
+* { box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background: var(--paper);
+}
+
+h1, h2, p { margin: 0; }
+
+button, input { font: inherit; }
+
+.btn-primary {
+  min-height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-primary:disabled { opacity: 0.65; cursor: wait; }
+
+.error-text { color: var(--danger); font-size: 0.875rem; }
+
+/* ---- login.css (unchanged from the React version) ---- */
+.login-page {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  min-height: 100%;
+}
+
+.login-brand {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 16px;
+  padding: 64px;
+  color: #fff;
+  background: var(--ink);
+}
+
+.login-brand h1 {
+  max-width: 10ch;
+  font-family: var(--font-display);
+  font-size: clamp(2.5rem, 5vw, 4.25rem);
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.login-brand p { max-width: 36ch; color: #aab4c8; }
+
+.login-form {
+  align-self: center;
+  justify-self: center;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, 100% - 48px);
+}
+
+.login-form h2 { font-family: var(--font-display); font-size: 1.75rem; margin-bottom: 8px; }
+.login-form label { font-weight: 500; margin-top: 8px; }
+
+.login-form input {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.login-form .btn-primary { margin-top: 16px; }
+
+@media (max-width: 768px) {
+  .login-page { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  .login-brand { padding: 32px 24px; }
+  .login-brand h1 { max-width: none; font-size: 2.25rem; }
+  .login-form { padding: 32px 0; }
+}

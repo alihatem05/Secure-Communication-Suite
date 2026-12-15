@@ -8,7 +8,9 @@ PROJECT_DIR = BACKEND_DIR.parent
 load_dotenv(BACKEND_DIR / ".env")
 
 FRONTEND_DIR = PROJECT_DIR / "frontend"
-STATIC_DIR = FRONTEND_DIR / "static"
+LOGIN_PAGE_DIR = FRONTEND_DIR / "login"
+CLIENT_PAGE_DIR = FRONTEND_DIR / "client"
+SERVER_PAGE_DIR = FRONTEND_DIR / "server"
 DATABASE_URL = os.environ.get("DATABASE_URL")
 JWT_SECRET = os.environ.get("JWT_SECRET")
 ALGORITHM = "HS256"

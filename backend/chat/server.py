@@ -8,7 +8,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from backend.chat.api.router import chat_router
-from backend.config import (CLIENT_URL, DATABASE_URL, FRONTEND_DIR, STATIC_DIR, SERVER_URL)
+from backend.config import (
+    CLIENT_URL,
+    DATABASE_URL,
+    SERVER_PAGE_DIR,
+    SERVER_URL,
+)
 from backend.database import init_db
 
 app_engine = create_async_engine(DATABASE_URL)
@@ -27,18 +32,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Server Chat", lifespan=lifespan)
 app.state.session_factory = session_factory
 app.add_middleware(CORSMiddleware, allow_origins=[CLIENT_URL], allow_methods=["*"], allow_headers=["*"])
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/static/server", StaticFiles(directory=str(SERVER_PAGE_DIR)), name="server-static")
 app.include_router(chat_router)
 
 
 @app.get("/", include_in_schema=False)
 async def home_page() -> FileResponse:
-    return FileResponse(FRONTEND_DIR / "chat.html")
+    return FileResponse(SERVER_PAGE_DIR / "index.html")
 
 
 @app.get("/chat", include_in_schema=False)
 async def chat_page() -> FileResponse:
-    return FileResponse(FRONTEND_DIR / "chat.html")
+    return FileResponse(SERVER_PAGE_DIR / "index.html")
 
 
 @app.get("/api/info")

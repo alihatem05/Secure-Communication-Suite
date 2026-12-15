@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101522">
+    <title>Sign in - Simple Chat</title>
+    <link rel="stylesheet" href="/static/login/styles.css">
+    <script src="/static/login/login.js" defer></script>
+  </head>
+  <body>
+    <div class="login-page">
+      <section class="login-brand">
+        <h1>Secure Communication Suite</h1>
+      </section>
+
+      <form class="login-form">
+        <h2>Log in</h2>
+
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" maxlength="64" autofocus required>
+
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+
+        <button class="btn-primary" type="submit">Log in</button>
+      </form>
+    </div>
+  </body>
+</html>
