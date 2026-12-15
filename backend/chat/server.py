@@ -1,17 +1,60 @@
-import argparse
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+from urllib.parse import urlsplit
 import uvicorn
-from backend.chat.common import create_app
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from backend.chat.api.router import chat_router
+from backend.config import (CLIENT_URL, DATABASE_URL, FRONTEND_DIR, STATIC_DIR, SERVER_URL)
+from backend.database import init_db
 
-app = create_app("Server")
+app_engine = create_async_engine(DATABASE_URL)
+session_factory = async_sessionmaker(app_engine, expire_on_commit=False)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run the chat server and its web UI.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
-    args = parser.parse_args()
-    uvicorn.run(app, host=args.host, port=args.port)
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    await init_db(app_engine)
+    try:
+        yield
+    finally:
+        await app_engine.dispose()
 
+
+app = FastAPI(title="Server Chat", lifespan=lifespan)
+app.state.session_factory = session_factory
+app.add_middleware(CORSMiddleware, allow_origins=[CLIENT_URL], allow_methods=["*"], allow_headers=["*"])
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.include_router(chat_router)
+
+
+@app.get("/", include_in_schema=False)
+async def home_page() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "chat.html")
+
+
+@app.get("/chat", include_in_schema=False)
+async def chat_page() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "chat.html")
+
+
+@app.get("/api/info")
+async def get_info() -> dict[str, str]:
+    return {"name": "Server", "role": "server", "server_url": ""}
+
+
+def main() -> None:
+    address = urlsplit(SERVER_URL)
+    if (
+        address.scheme not in {"http", "https"}
+        or not address.hostname
+        or address.path not in {"", "/"}
+    ):
+        raise ValueError("SERVER_URL must be an absolute http(s) URL.")
+    uvicorn.run(app, host=address.hostname, port=address.port or (443 if address.scheme == "https" else 80),)
 
 if __name__ == "__main__":
     main()

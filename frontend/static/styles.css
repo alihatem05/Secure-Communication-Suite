@@ -11,6 +11,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   min-width: 320px;
   min-height: 100vh;
@@ -43,6 +47,17 @@ textarea {
 
 .topbar {
   margin-bottom: 24px;
+}
+
+.chat-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.current-user {
+  color: #c9d2ea;
+  font-size: 0.88rem;
 }
 
 h1,
@@ -92,10 +107,31 @@ h2 {
 
 .settings {
   display: grid;
-  grid-template-columns: minmax(150px, 0.8fr) minmax(220px, 1.2fr);
+  grid-template-columns: minmax(220px, 1fr);
   gap: 16px;
   padding: 18px;
   margin-bottom: 16px;
+}
+
+.auth-shell {
+  width: min(440px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 64px 0 32px;
+}
+
+.login-panel {
+  display: grid;
+  gap: 18px;
+  padding: 24px;
+}
+
+.login-panel h2 {
+  margin-top: -12px;
+}
+
+.login-panel .delivery-status {
+  min-height: 0;
+  padding-top: 0;
 }
 
 label {
@@ -224,6 +260,19 @@ button:disabled {
   opacity: 0.65;
 }
 
+.secondary-button {
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1px solid #39445f;
+  background: #192033;
+  color: #c9d2ea;
+  font-size: 0.82rem;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background: #242d43;
+}
+
 .delivery-status {
   min-height: 22px;
   padding: 8px 4px 0;
@@ -252,6 +301,20 @@ button:disabled {
 @media (max-width: 560px) {
   .chat-shell {
     padding-top: 24px;
+  }
+
+  .auth-shell {
+    padding-top: 36px;
+  }
+
+  .topbar {
+    align-items: flex-start;
+  }
+
+  .chat-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
   }
 
   .settings {

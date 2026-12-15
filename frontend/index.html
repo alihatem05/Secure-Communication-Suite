@@ -4,50 +4,34 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#101522">
-    <title>Simple Chat</title>
+    <title>Sign in - Simple Chat</title>
     <link rel="stylesheet" href="/static/styles.css">
-    <script src="/static/app.js" defer></script>
+    <script src="/static/login.js" defer></script>
   </head>
   <body>
-    <main class="chat-shell">
+    <main class="auth-shell">
       <header class="topbar">
         <div>
           <p class="eyebrow">PEER-TO-PEER CHAT</p>
           <h1>Simple Chat</h1>
         </div>
-        <span id="service-name" class="service-pill">Connecting...</span>
       </header>
 
-      <section class="settings panel" aria-label="Chat settings">
+      <form id="login-form" class="login-panel panel">
+        <p class="eyebrow">ACCOUNT LOGIN</p>
+        <h2>Sign in</h2>
         <label>
-          Your name
-          <input id="sender" maxlength="40" autocomplete="nickname" required>
+          Username
+          <input name="username" autocomplete="username" maxlength="64" required>
         </label>
         <label>
-          Other user's server URL
-          <input id="peer-url" type="url" placeholder="http://127.0.0.1:8001" required>
+          Password
+          <input name="password" type="password" autocomplete="current-password" maxlength="256" required>
         </label>
-      </section>
-
-      <section class="conversation panel" aria-label="Conversation">
-        <div class="conversation-heading">
-          <div>
-            <p class="eyebrow">MESSAGES</p>
-            <h2>Your conversation</h2>
-          </div>
-          <span id="connection-status" class="connection-status">Loading messages...</span>
-        </div>
-        <ol id="messages" class="messages" aria-live="polite"></ol>
-        <p id="empty-state" class="empty-state">No messages yet. Send a message to get started.</p>
-      </section>
-
-      <form id="message-form" class="composer panel">
-        <label class="sr-only" for="message-text">Message</label>
-        <textarea id="message-text" rows="2" maxlength="2000" placeholder="Write a message..." required></textarea>
-        <button id="send-button" type="submit">Send message</button>
+        <button id="login-button" type="submit">Sign in</button>
+        <p id="login-status" class="delivery-status" role="status"></p>
       </form>
-      <p id="delivery-status" class="delivery-status" role="status"></p>
-      <p class="notice">Messages are plain text and kept in memory only. Do not use this app for private or sensitive conversations.</p>
+      <p class="notice">Accounts are provisioned by the administrator. There is no public registration.</p>
     </main>
   </body>
 </html>
