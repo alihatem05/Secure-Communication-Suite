@@ -25,6 +25,27 @@ def test_save_and_read_back(db_path):
     assert got["from"] == "alice" and got["to"] == "bob" and got["signature"] == "c2ln"
  
  
+def test_signature_fields_kept_for_offline_delivery(db_path):
+    store = MessageStore(block_cipher.generate_key(), db_path)
+    saved = store.save("alice", "bob", "hi", signature="c2ln", msg_id="ab" * 16,
+                       signed_at=1_800_000_000)
+    got = store.pending_for("bob")[0]
+    assert got["id"] == saved["id"]
+    assert got["msg_id"] == "ab" * 16 and got["signed_at"] == 1_800_000_000
+
+
+def test_old_database_gets_the_new_columns(db_path):
+    db = sqlite3.connect(db_path)                    # a messages.db from before the change
+    db.execute("""CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  sender TEXT NOT NULL, recipient TEXT NOT NULL, created_at REAL NOT NULL,
+                  body BLOB NOT NULL, signature TEXT, delivered INTEGER NOT NULL DEFAULT 0)""")
+    db.commit()
+    db.close()
+    store = MessageStore(block_cipher.generate_key(), db_path)
+    saved = store.save("alice", "bob", "hello", msg_id="cd" * 16, signed_at=5)
+    assert store.get(saved["id"])["msg_id"] == "cd" * 16
+
+
 def test_body_not_stored_in_plaintext(db_path):
     store = MessageStore(block_cipher.generate_key(), db_path)
     store.save("alice", "bob", "the launch code is 0000")
@@ -72,4 +93,4 @@ def test_storage_key_file(tmp_path):
 def test_rejects_bad_key_length(db_path):
     with pytest.raises(ValueError):
         MessageStore(b"short", db_path)
- 
+ 

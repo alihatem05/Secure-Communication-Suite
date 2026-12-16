@@ -12,26 +12,38 @@ inbox (receive()), everything else is the answer to our last request.
  
 Optional per-user signatures: pass signing_key=<your RSA private key> to
 send_message(); the recipient checks it with verify_message() and the sender's
-public key. The signature covers sender, recipient and body, so the server (or
-anyone with the storage key) can't change the text or claim another sender
-without it showing. It does not stop the same signed message being re-sent.
- 
+public key. The signature covers sender, recipient, body, a random message id and
+the time it was signed, so the server (or anyone with the storage key) can't change
+the text or claim another sender without it showing. To stop an old signed message
+being re-sent, the recipient also runs it through a ReplayGuard, which refuses an
+id it has already seen and a timestamp outside the allowed window.
+
 Run it:   python -m net.client --port 5000 [--fingerprint ab12:...]   (from src/)
 """
 import argparse
 import base64
 import getpass
 import json
+import logging
+import os
 import queue
+import re
+import secrets
 import socket
 import threading
- 
+import tempfile
+import time
+from collections import OrderedDict
+from pathlib import Path
+
 from Crypto.PublicKey import RSA
  
 from crypto import public_key
  
-from .protocol import AUTH, ERROR, MSG, ProtocolError
+from .protocol import AUTH, ERROR, MSG, PING, ProtocolError
 from .secure_channel import client_handshake
+
+log = logging.getLogger("net.client")
  
  
 class ServerError(Exception):
@@ -42,24 +54,147 @@ class ServerError(Exception):
 # Message signatures (end-to-end, optional)
 # ============================================================================
  
-def signed_bytes(sender: str, recipient: str, body: str) -> bytes:
-    return b"chat-msg|" + json.dumps([sender, recipient, body]).encode("utf-8")
- 
- 
-def sign_message(private_key: RSA.RsaKey, sender: str, recipient: str, body: str) -> str:
-    sig = public_key.sign(private_key, signed_bytes(sender, recipient, body))
-    return base64.b64encode(sig).decode("ascii")
- 
- 
+MSG_ID_BYTES = 16                       # random id: 32 hex characters
+SIG_MAX_AGE = 7 * 24 * 3600             # a signed message is accepted for 7 days
+                                        # (long enough for offline delivery)
+SIG_MAX_CLOCK_SKEW = 5 * 60             # tolerate clocks up to 5 minutes apart
+SEEN_IDS_LIMIT = 10_000                 # ids remembered per receiver
+KEEPALIVE_INTERVAL = 20.0               # seconds between PINGs; well under the
+                                        # server's 30 s timeout before login
+_MSG_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def signed_bytes(sender: str, recipient: str, body: str, msg_id: str,
+                 signed_at: int) -> bytes:
+    return b"chat-msg-v2|" + json.dumps([sender, recipient, body, msg_id, signed_at]
+                                        ).encode("utf-8")
+
+
+def sign_message(private_key: RSA.RsaKey, sender: str, recipient: str, body: str,
+                 msg_id: str | None = None, signed_at: int | None = None) -> dict:
+    """Sign a message. Returns the fields to send with it:
+    {"signature": ..., "msg_id": ..., "signed_at": ...}. A fresh random id and the
+    current time are used unless given (giving them is only for tests)."""
+    msg_id = secrets.token_hex(MSG_ID_BYTES) if msg_id is None else msg_id
+    signed_at = int(time.time()) if signed_at is None else signed_at
+    sig = public_key.sign(private_key, signed_bytes(sender, recipient, body, msg_id, signed_at))
+    return {"signature": base64.b64encode(sig).decode("ascii"),
+            "msg_id": msg_id, "signed_at": signed_at}
+
+
 def verify_message(sender_public: RSA.RsaKey, msg: dict) -> bool:
-    """True if a received message carries a valid signature by sender_public."""
+    """True if a received message carries a valid signature by sender_public.
+
+    This checks the signature only. Use ReplayGuard.check() as well, so the same
+    signed message can't be accepted twice."""
     try:
         sig = base64.b64decode(msg["signature"], validate=True)
-        data = signed_bytes(msg["from"], msg["to"], msg["body"])
+        msg_id, signed_at = msg["msg_id"], msg["signed_at"]
+        if not isinstance(msg_id, str) or not _MSG_ID.match(msg_id) \
+                or not isinstance(signed_at, int) or isinstance(signed_at, bool):
+            return False
+        data = signed_bytes(msg["from"], msg["to"], msg["body"], msg_id, signed_at)
     except (KeyError, TypeError, ValueError):
         return False
     return public_key.verify(sender_public, data, sig)
- 
+
+
+class ReplayGuard:
+    """Remembers which signed messages one receiver has already accepted.
+
+    check() refuses a message whose timestamp is too old or in the future, or whose
+    id was seen before. Ids older than max_age are forgotten (a message that old is
+    refused by its timestamp anyway), and at most `limit` ids are kept, so memory
+    stays bounded. Call it only after the signature has been verified, so nobody
+    can fill the list with ids they made up.
+
+    With `path`, the seen ids are also saved to that JSON file after every accepted
+    message ({"seen": {"<msg_id>": <signed_at>, ...}}), and loaded again when a new
+    guard is made, so a replay is still refused after a restart. A missing file
+    starts empty; an unreadable or corrupted one also starts empty, with a warning
+    in `load_warning` (and the log). Writes go to a temp file that then replaces the
+    real one, so a crash can't leave a half-written file.
+    """
+
+    def __init__(self, max_age: int = SIG_MAX_AGE, max_skew: int = SIG_MAX_CLOCK_SKEW,
+                 limit: int = SEEN_IDS_LIMIT, clock=time.time,
+                 path: str | os.PathLike | None = None):
+        self.max_age, self.max_skew, self.limit = max_age, max_skew, limit
+        self._clock = clock
+        self._seen: OrderedDict[str, int] = OrderedDict()      # msg_id -> signed_at
+        self._lock = threading.Lock()
+        self.path = Path(path) if path is not None else None
+        self.load_warning: str | None = None
+        if self.path is not None:
+            self._load()
+
+    # ---------------------------------------------------------------- file
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            seen = data["seen"]
+            if not isinstance(seen, dict):
+                raise ValueError("'seen' is not an object")
+            entries = []
+            for msg_id, signed_at in seen.items():
+                if not _MSG_ID.match(msg_id) or not isinstance(signed_at, int) \
+                        or isinstance(signed_at, bool):
+                    raise ValueError(f"bad entry {msg_id!r}")
+                entries.append((signed_at, msg_id))
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+            self.load_warning = (f"seen-message file {self.path} is unreadable ({exc}); "
+                                 f"starting with an empty list")
+            log.warning(self.load_warning)
+            return
+        for signed_at, msg_id in sorted(entries):          # oldest first, like check()
+            self._seen[msg_id] = signed_at
+        with self._lock:
+            self._forget_old(self._clock())
+            self._enforce_limit()
+
+    def _save(self) -> None:
+        """Write the seen ids atomically. Called with self._lock held."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".seen-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"seen": dict(self._seen)}, fh)
+            os.replace(tmp, self.path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+
+    def _enforce_limit(self) -> None:
+        while len(self._seen) > self.limit:
+            self._seen.popitem(last=False)                     # drop the oldest
+
+    def check(self, msg: dict) -> str | None:
+        """None if the message is fresh (and remember it), else "stale" or "replayed"."""
+        msg_id, signed_at = msg["msg_id"], msg["signed_at"]
+        now = self._clock()
+        if signed_at > now + self.max_skew or signed_at < now - self.max_age:
+            return "stale"
+        with self._lock:
+            self._forget_old(now)
+            if msg_id in self._seen:
+                return "replayed"
+            self._seen[msg_id] = signed_at
+            self._enforce_limit()
+            if self.path is not None:
+                try:
+                    self._save()
+                except OSError as exc:      # still remembered in memory for this run
+                    log.warning("could not save %s: %s", self.path, exc)
+        return None
+
+    def _forget_old(self, now: float) -> None:
+        cutoff = now - self.max_age
+        for old_id in [i for i, t in self._seen.items() if t < cutoff]:
+            del self._seen[old_id]
+
  
 # ============================================================================
 # Client
@@ -76,6 +211,7 @@ class ChatClient:
         self.token = None
         self._inbox: queue.Queue = queue.Queue()      # chat messages pushed to us
         self._replies: queue.Queue = queue.Queue()    # answers to our requests
+        self._closed = threading.Event()
  
     def connect(self) -> str:
         """Connect and run the handshake. Returns the server's fingerprint."""
@@ -125,9 +261,23 @@ class ChatClient:
         """Send a chat message. Returns the id the server stored it under."""
         fields = {"token": self.token, "to": to, "body": body}
         if signing_key is not None:
-            fields["signature"] = sign_message(signing_key, self.username, to, body)
+            fields.update(sign_message(signing_key, self.username, to, body))
         return self._request(MSG, **fields)["id"]
  
+    def ping(self) -> None:
+        """Tell the server this session is still in use (it sends no reply)."""
+        self.channel.send(PING)
+
+    def start_keepalive(self, interval: float = KEEPALIVE_INTERVAL) -> None:
+        """PING every `interval` seconds in the background until close()."""
+        def loop():
+            while not self._closed.wait(interval):
+                try:
+                    self.ping()
+                except OSError:
+                    return                            # connection is gone
+        threading.Thread(target=loop, daemon=True).start()
+
     def receive(self, timeout: float | None = None) -> dict | None:
         """Next incoming chat message, or None on timeout / closed connection."""
         try:
@@ -136,6 +286,7 @@ class ChatClient:
             return None
  
     def close(self) -> None:
+        self._closed.set()                            # stops the keep-alive thread
         if self.channel:
             self.channel.close()
  
@@ -144,37 +295,60 @@ class ChatClient:
 # Command line
 # ============================================================================
  
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Secure chat client")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5000)
     parser.add_argument("--fingerprint", help="expected server fingerprint (pinning)")
-    args = parser.parse_args()
- 
+    args = parser.parse_args(argv)
+
     client = ChatClient(args.host, args.port, args.fingerprint)
-    fp = client.connect()
-    print(f"Connected. Server fingerprint: {fp}")
-    username = input("Username: ").strip()
-    password = getpass.getpass("Password: ")
-    if input("Register a new account? [y/N] ").strip().lower() == "y":
-        client.register(username, password)
-    client.login(username, password)
+    try:
+        fp = client.connect()
+    except (ProtocolError, OSError) as exc:
+        print(f"could not connect to {args.host}:{args.port}: {exc}")
+        raise SystemExit(1) from None
+    try:
+        client.start_keepalive()
+        print(f"Connected. Server fingerprint: {fp}")
+        username = input("Username: ").strip()
+        password = getpass.getpass("Password: ")
+        if input("Register a new account? [y/N] ").strip().lower() == "y":
+            client.register(username, password)
+        client.login(username, password)
+    except (ServerError, ConnectionError) as exc:       # e.g. wrong password, locked
+        print(f"error: {exc}")
+        client.close()
+        raise SystemExit(1) from None
+    except (EOFError, KeyboardInterrupt):               # input ended: just quit
+        client.close()
+        return
     print("Logged in. Type  recipient: message   (empty line to quit)")
- 
+
     def show_incoming():
         while (msg := client.receive()) is not None:
             print(f"\n[{msg['from']}] {msg['body']}")
- 
+
     threading.Thread(target=show_incoming, daemon=True).start()
-    while line := input():
-        to, _, body = line.partition(":")
-        try:
-            client.send_message(to.strip(), body.strip())
-        except ServerError as exc:
-            print(f"error: {exc}")
-    client.close()
+    try:
+        while line := input():
+            to, sep, body = line.partition(":")
+            if not sep or not to.strip() or not body.strip():
+                print("format:  recipient: message")
+                continue
+            try:
+                client.send_message(to.strip(), body.strip())
+            except ServerError as exc:
+                print(f"error: {exc}")
+            except ConnectionError:
+                print("connection closed by the server")
+                break
+    except (EOFError, KeyboardInterrupt):
+        pass
+    finally:
+        client.close()
  
  
 if __name__ == "__main__":
     main()
- 
+ 

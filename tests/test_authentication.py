@@ -16,7 +16,7 @@ from authentication import (AccountLocked, AuthService, InvalidCredentials,  # n
                             JsonUserStore, TokenManager, UserExists,
                             WeakPassword, hash_password, password_problems, verify_password)
 from authentication import password_utils  # noqa: E402
-from authentication.auth_service import _b64d, _b64e  # noqa: E402
+from authentication.auth_service import InvalidUsername, _b64d, _b64e  # noqa: E402
 
 REAL_ITERATIONS = password_utils.DEFAULT_ITERATIONS   # captured before tests lower it
 
@@ -180,6 +180,50 @@ def test_duplicate_username_rejected(auth):
     auth.register("jana", PASSWORD)
     with pytest.raises(UserExists):
         auth.register("jana", PASSWORD)
+
+
+def test_username_is_lowercased_so_case_variants_are_the_same_account(auth):
+    user_id = auth.register("  Jana ", PASSWORD)
+    assert auth.store.get("jana").user_id == user_id
+    with pytest.raises(UserExists):
+        auth.register("JANA", PASSWORD)
+    assert auth.verify_token(auth.login("JaNa", PASSWORD)) == user_id   # login uses the same rule
+
+
+@pytest.mark.parametrize("bad", [
+    "",                     # empty
+    "ab",                   # too short
+    "a" * 33,               # too long
+    "a" * 500,
+    "../evil",              # path characters
+    "bob smith",            # space inside
+    "\uff41\uff4c\uff49\uff43\uff45",   # full-width look-alike of "alice"
+    "\u0430lice",           # Cyrillic "a" look-alike
+    "jana!",
+    None,                   # not a string
+])
+def test_invalid_usernames_rejected(auth, bad):
+    with pytest.raises(InvalidUsername):
+        auth.register(bad, PASSWORD)
+
+
+def test_valid_usernames_accepted(auth):
+    for name in ("abc", "a" * 32, "jana_2026", "ali.hatem", "youssef-w"):
+        auth.register(name, PASSWORD)
+        assert auth.store.get(name) is not None
+
+
+def test_login_with_invalid_username_gives_the_normal_error(auth):
+    with pytest.raises(InvalidCredentials):
+        auth.login("../evil", PASSWORD)
+    with pytest.raises(InvalidCredentials):
+        auth.login(None, PASSWORD)
+
+
+def test_change_password_uses_the_same_username_rule(auth):
+    auth.register("jana", PASSWORD)
+    auth.change_password("JANA", PASSWORD, NEW_PASSWORD)
+    assert auth.login("jana", NEW_PASSWORD)
 
 
 def test_weak_password_rejected(auth):

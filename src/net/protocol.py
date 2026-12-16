@@ -10,6 +10,7 @@ Message = one JSON object in a frame, with a "type" field:
     AUTH          register / login / logout              (encrypted)
     MSG           a chat message, or the server's reply  (encrypted)
     ERROR         something went wrong                   (plaintext or encrypted)
+    PING          keep-alive from the client, no reply   (encrypted)
  
 After the handshake every frame is sealed by FrameCipher:
     payload = [8-byte counter][AES-256-GCM blob]
@@ -35,7 +36,8 @@ KEY_EXCHANGE = "KEY_EXCHANGE"
 AUTH = "AUTH"
 MSG = "MSG"
 ERROR = "ERROR"
-MESSAGE_TYPES = {HELLO, KEY_EXCHANGE, AUTH, MSG, ERROR}
+PING = "PING"
+MESSAGE_TYPES = {HELLO, KEY_EXCHANGE, AUTH, MSG, ERROR, PING}
  
 PROTOCOL_VERSION = "secure-chat-v1"
 CLIENT_TO_SERVER = "c2s"
@@ -160,4 +162,4 @@ class FrameCipher:
             raise ProtocolError("frame failed authentication (tampered or wrong key)") from None
         self.recv_counter += 1
         return plaintext
- 
+ 

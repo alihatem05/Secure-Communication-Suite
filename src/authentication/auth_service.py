@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -32,6 +33,21 @@ class WeakPassword(AuthError):
  
 class UserExists(AuthError):
     """The username is already taken."""
+
+
+class InvalidUsername(AuthError):
+    """The username breaks the naming rules (see USERNAME_RULE)."""
+
+
+# Usernames: 3-32 characters, lowercase a-z, digits, "_", "." and "-" only.
+# Names are lowercased first, so "Alice" and "alice" are the same account, and
+# look-alike Unicode letters (e.g. a full-width or Cyrillic "alice") or "../x" are refused.
+USERNAME_RULE = re.compile(r"^[a-z0-9_.-]{3,32}$")
+
+
+def normalize_username(username) -> str:
+    """Strip spaces and lowercase. Returns "" for anything that isn't a string."""
+    return username.strip().lower() if isinstance(username, str) else ""
  
  
  
@@ -136,9 +152,9 @@ class AuthService:
  
     # ---------------------------------------------------------------- password-based
     def register(self, username: str, password: str) -> str:
-        username = username.strip()
-        if not username:
-            raise InvalidCredentials("username is required")
+        username = normalize_username(username)
+        if not USERNAME_RULE.fullmatch(username):
+            raise InvalidUsername("username must be 3-32 characters: a-z, 0-9, '_', '.' or '-'")
         problems = password_problems(password, username)
         if problems:
             raise WeakPassword("password " + "; ".join(problems))
@@ -155,7 +171,7 @@ class AuthService:
  
     def _check_password(self, username: str, password: str) -> UserRecord:
         """Verify a password with lockout. Raises InvalidCredentials or AccountLocked."""
-        username = username.strip() if isinstance(username, str) else ""
+        username = normalize_username(username)     # same rule as register
         with self._lock:
             return self._check_password_locked(username, password)
  

@@ -8,7 +8,8 @@ For each connection:
               -> {"type": "AUTH", "status": "ok", "token": ..., "username": ...}
            {"type": "AUTH", "action": "logout"}
     3. MSG messages, only after login:
-           {"type": "MSG", "token": ..., "to": "bob", "body": "hi", "signature": optional}
+           {"type": "MSG", "token": ..., "to": "bob", "body": "hi",
+            "signature", "msg_id", "signed_at": optional, see net/client.py}
               -> {"type": "MSG", "status": "stored", "id": 7}
        The token is checked on every message and must belong to the user who logged
        in on this connection. The sender is ALWAYS that user: a message that tries
@@ -21,6 +22,17 @@ For each connection:
  
 Any tampered, replayed or reordered frame ends the connection (the counters can't
 resynchronise after that).
+
+Timeouts (all configurable on ChatServer, so tests can use small values):
+    auth_timeout   a connection that is not logged in is closed after this many
+                   seconds without a frame (default 30 s), freeing its MAX_CLIENTS slot
+    idle_timeout   the same after login (default 10 min). Clients send PING
+                   (no reply) every so often to keep an active session open.
+    io_timeout     the longest one send, or one half-received frame, may take
+                   (default 10 s). A recipient that stops reading is disconnected
+                   instead of blocking the thread that is delivering to it.
+Delivery never sends while holding the shared lock, so one slow recipient can't
+hold up messages to anyone else.
  
 Run it:   python -m net.server --port 5000          (from the src/ folder)
 """
@@ -29,15 +41,17 @@ import getpass
 import logging
 import os
 import secrets
+import select
 import socket
+import sqlite3
 import threading
  
 from Crypto.PublicKey import RSA
  
 from authentication import AuthError, AuthService
-from storage.message_store import MessageStore
- 
-from .protocol import AUTH, ERROR, MSG, ProtocolError
+from storage.message_store import MessageStore, MessageStoreError
+
+from .protocol import AUTH, ERROR, MSG, PING, ProtocolError
 from .secure_channel import SecureChannel, server_handshake
  
 log = logging.getLogger("net.server")
@@ -45,11 +59,18 @@ log = logging.getLogger("net.server")
 MAX_BODY_CHARS = 16 * 1024
 MAX_SIGNATURE_CHARS = 1024
 MAX_CLIENTS = 100
+AUTH_TIMEOUT = 30.0                 # seconds without a frame before login
+IDLE_TIMEOUT = 10 * 60.0            # seconds without a frame after login
+IO_TIMEOUT = 10.0                   # one send / one half-received frame
  
  
 class ChatServer:
     def __init__(self, server_key: RSA.RsaKey, auth: AuthService, store: MessageStore,
-                 host: str = "127.0.0.1", port: int = 0):
+                 host: str = "127.0.0.1", port: int = 0,
+                 auth_timeout: float = AUTH_TIMEOUT, idle_timeout: float = IDLE_TIMEOUT,
+                 io_timeout: float = IO_TIMEOUT, max_clients: int = MAX_CLIENTS):
+        self.auth_timeout, self.idle_timeout = auth_timeout, idle_timeout
+        self.io_timeout, self.max_clients = io_timeout, max_clients
         self.server_key = server_key
         self.auth = auth
         self.store = store
@@ -101,7 +122,7 @@ class ChatServer:
                 sock.close()
                 break
             with self._clients_lock:
-                if len(self._clients) >= MAX_CLIENTS:
+                if len(self._clients) >= self.max_clients:
                     sock.close()
                     continue
                 self._clients.add(sock)
@@ -112,27 +133,51 @@ class ChatServer:
     def _handle_client(self, sock: socket.socket, addr) -> None:
         session = {"user_id": None, "username": None, "token": None, "channel": None}
         try:
+            sock.settimeout(self.io_timeout)            # bounds every send and recv
+            if not self._wait_for_frame(sock, self.auth_timeout):
+                log.info("closing %s: no handshake within %.0f s", addr, self.auth_timeout)
+                return
             channel = server_handshake(sock, self.server_key)
             session["channel"] = channel
             log.info("handshake ok with %s", addr)
             while True:
+                limit = self.idle_timeout if session["user_id"] else self.auth_timeout
+                if not self._wait_for_frame(sock, limit):
+                    log.info("closing %s: idle for %.0f s", addr, limit)
+                    return
                 msg = channel.recv()
-                if msg["type"] == AUTH:
-                    self._handle_auth(session, msg)
-                elif msg["type"] == MSG:
-                    self._handle_msg(session, msg)
-                else:
-                    channel.send(ERROR, error=f"unexpected {msg['type']} message")
+                try:
+                    if msg["type"] == AUTH:
+                        self._handle_auth(session, msg)
+                    elif msg["type"] == MSG:
+                        self._handle_msg(session, msg)
+                    elif msg["type"] == PING:
+                        pass                            # keep-alive: no reply needed
+                    else:
+                        channel.send(ERROR, error=f"unexpected {msg['type']} message")
+                except (MessageStoreError, sqlite3.Error) as exc:
+                    # a storage problem fails this one request, not the connection
+                    log.error("storage error for %s: %s", addr, exc)
+                    channel.send(ERROR, error="message storage error, try again")
         except ProtocolError as exc:
             log.info("closing %s: %s", addr, exc)
         except OSError:
-            pass                                        # connection dropped
+            pass                                        # connection dropped or timed out
         finally:
             self._go_offline(session)
             with self._clients_lock:
                 self._clients.discard(sock)
             sock.close()
  
+    @staticmethod
+    def _wait_for_frame(sock: socket.socket, timeout: float) -> bool:
+        """True once the peer has sent something, False after `timeout` seconds."""
+        try:
+            readable, _, _ = select.select([sock], [], [], timeout)
+        except ValueError:                  # socket already closed (stop() or a drop)
+            raise OSError("connection closed") from None
+        return bool(readable)
+
     def _handle_auth(self, session: dict, msg: dict) -> None:
         channel = session["channel"]
         action = msg.get("action")
@@ -176,6 +221,7 @@ class ChatServer:
             channel.send(ERROR, error="'from' is set by the server; do not send it")
             return
         to, body, signature = msg.get("to"), msg.get("body"), msg.get("signature")
+        msg_id, signed_at = msg.get("msg_id"), msg.get("signed_at")
         if not isinstance(to, str) or self.auth.store.get(to) is None:
             channel.send(ERROR, error="unknown recipient")
             return
@@ -186,30 +232,48 @@ class ChatServer:
                                       or len(signature) > MAX_SIGNATURE_CHARS):
             channel.send(ERROR, error="invalid signature field")
             return
- 
-        stored = self.store.save(session["username"], to, body, signature)
+        # kept with the message so the recipient can check the signature and replays
+        if msg_id is not None and (not isinstance(msg_id, str) or len(msg_id) > 64):
+            channel.send(ERROR, error="invalid msg_id field")
+            return
+        if signed_at is not None and (not isinstance(signed_at, int)
+                                      or isinstance(signed_at, bool)):
+            channel.send(ERROR, error="invalid signed_at field")
+            return
+
+        stored = self.store.save(session["username"], to, body, signature,
+                                 msg_id=msg_id, signed_at=signed_at)
         channel.send(MSG, status="stored", id=stored["id"])
         self._deliver(stored)
  
     # ---------------------------------------------------------------- delivery
     def _deliver(self, stored: dict) -> None:
-        with self._delivery_lock:
+        with self._delivery_lock:                       # only the lookup is locked
             target = self._online.get(stored["to"])
-            if target is None:
-                return                                  # delivered at next login
-            try:
-                target.send(MSG, **stored)
-                self.store.mark_delivered(stored["id"])
-            except OSError:
-                pass                                    # recipient just disconnected
- 
+        if target is not None:
+            self._send_to(target, stored)               # else: delivered at next login
+
+    def _send_to(self, target: SecureChannel, stored: dict) -> bool:
+        """Push one stored message. Each message is claimed first, so it is sent once
+        even if login and live delivery race; it is released again if the send fails."""
+        if not self.store.claim_delivery(stored["id"]):
+            return True                                 # someone else already sent it
+        try:
+            target.send(MSG, **stored)                  # bounded by io_timeout
+            return True
+        except OSError as exc:
+            self.store.release_delivery(stored["id"])   # retried at its next login
+            log.info("dropping a recipient that is not reading: %s", exc)
+            target.close()                              # ends that client's thread too
+            return False
+
     def _go_online(self, session: dict) -> None:
         """Register the user as online and push anything that arrived while away."""
         with self._delivery_lock:
             self._online[session["username"]] = session["channel"]
-            for stored in self.store.pending_for(session["username"]):
-                session["channel"].send(MSG, **stored)
-                self.store.mark_delivered(stored["id"])
+        for stored in self.store.pending_for(session["username"], skip_unreadable=True):
+            if not self._send_to(session["channel"], stored):
+                break
  
     def _go_offline(self, session: dict) -> None:
         with self._delivery_lock:
@@ -255,4 +319,4 @@ def main() -> None:
  
 if __name__ == "__main__":
     main()
- 
+ 

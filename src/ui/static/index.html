@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Secure Chat</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <span>Secure Chat</span>
+      <span class="sub">CSE461 Secure Communication Suite</span>
+    </div>
+    <div class="pills">
+      <span id="pill-conn" class="pill off">Not connected</span>
+      <span id="pill-user" class="pill hidden"></span>
+      <button id="btn-logout" class="ghost hidden" type="button">Log out</button>
+      <button id="btn-disconnect" class="ghost hidden" type="button">Disconnect</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main class="main">
+      <!-- Connect -->
+      <section id="screen-connect" class="screen card narrow">
+        <h1>Connect to a server</h1>
+        <p class="muted">The handshake runs in Python: RSA-2048 OAEP wraps a fresh AES-256 session key, then every frame is sealed with AES-GCM.</p>
+        <form id="form-connect" class="form">
+          <div class="row">
+            <label>Host <input id="in-host" autocomplete="off" required></label>
+            <label class="port">Port <input id="in-port" type="number" min="1" max="65535" required></label>
+          </div>
+          <p id="pinned-hint" class="hint hidden"></p>
+          <button class="primary" type="submit">Connect</button>
+          <p id="err-connect" class="error hidden" role="alert"></p>
+          <button id="btn-forget" class="link hidden" type="button">Forget the pinned key for this server</button>
+        </form>
+      </section>
+
+      <!-- Login / register -->
+      <section id="screen-auth" class="screen hidden">
+        <div class="card narrow server-card">
+          <div class="server-head">
+            <span class="label">Server fingerprint</span>
+            <span id="auth-pin-badge" class="badge"></span>
+          </div>
+          <code id="auth-fp" class="fp"></code>
+          <p id="auth-pin-text" class="muted small"></p>
+          <button id="btn-pin" class="secondary hidden" type="button">Pin this fingerprint</button>
+        </div>
+        <div class="card narrow">
+          <div class="tabs" role="tablist">
+            <button id="tab-login" class="tab active" type="button" role="tab">Log in</button>
+            <button id="tab-register" class="tab" type="button" role="tab">Register</button>
+          </div>
+          <form id="form-auth" class="form">
+            <label>Username <input id="in-user" autocomplete="username" maxlength="64" required></label>
+            <label>Password <input id="in-pass" type="password" autocomplete="current-password" maxlength="128" required></label>
+            <ul id="policy" class="policy hidden"></ul>
+            <button id="btn-auth" class="primary" type="submit">Log in</button>
+            <p id="err-auth" class="error hidden" role="alert"></p>
+            <p id="ok-auth" class="success hidden" role="status"></p>
+          </form>
+        </div>
+      </section>
+
+      <!-- Chat -->
+      <section id="screen-chat" class="screen chat hidden">
+        <aside class="contacts">
+          <form id="form-contact" class="add-contact">
+            <input id="in-contact" placeholder="Add contact by username" maxlength="64" autocomplete="off">
+            <button class="secondary" type="submit" aria-label="Add contact">Add</button>
+          </form>
+          <ul id="contact-list" class="contact-list"></ul>
+          <p id="no-contacts" class="muted small pad">No contacts yet. Add someone by username, or wait for a message.</p>
+        </aside>
+        <div class="conversation">
+          <div class="conv-head">
+            <span id="conv-title">Pick a contact</span>
+            <span id="conv-sub" class="muted small"></span>
+          </div>
+          <div id="messages" class="messages"></div>
+          <form id="form-send" class="composer">
+            <input id="in-body" placeholder="Write a message" maxlength="16384" autocomplete="off" disabled>
+            <button id="btn-send" class="primary" type="submit" disabled>Send</button>
+          </form>
+          <p id="err-chat" class="error hidden inline" role="alert"></p>
+        </div>
+      </section>
+    </main>
+
+    <!-- Security panel -->
+    <aside class="security" aria-label="Security panel">
+      <h2>Security panel</h2>
+      <dl class="facts">
+        <div><dt>Handshake</dt><dd id="sec-handshake">not started</dd></div>
+        <div><dt>Server key</dt><dd id="sec-fp" class="mono">-</dd></div>
+        <div><dt>Pinning</dt><dd id="sec-pin">-</dd></div>
+        <div><dt>Session</dt><dd id="sec-session">-</dd></div>
+        <div><dt>Frames</dt><dd id="sec-frames">-</dd></div>
+        <div><dt>Session token</dt><dd id="sec-token">-</dd></div>
+        <div><dt>Your signing key</dt><dd id="sec-sign" class="mono">-</dd></div>
+      </dl>
+      <h3>Last frame sent</h3>
+      <div id="sec-last-sent" class="frame muted small">none yet</div>
+      <h3>Last frame received</h3>
+      <div id="sec-last-recv" class="frame muted small">none yet</div>
+      <h3>Event log</h3>
+      <ol id="sec-log" class="log"></ol>
+    </aside>
+  </div>
+</body>
+</html>

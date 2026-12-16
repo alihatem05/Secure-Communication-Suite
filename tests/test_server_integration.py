@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
  
 from authentication import AuthService, JsonUserStore, password_utils  # noqa: E402
 from crypto import block_cipher, public_key  # noqa: E402
-from net.client import ChatClient, ServerError, verify_message  # noqa: E402
+from net.client import ChatClient, ReplayGuard, ServerError, verify_message  # noqa: E402
 from net.protocol import MSG  # noqa: E402
 from net.server import ChatServer  # noqa: E402
 from storage.message_store import MessageStore  # noqa: E402
@@ -180,7 +180,23 @@ def test_signed_message_verifies_end_to_end(env):
     assert not verify_message(alice_key.publickey(), {**msg, "body": "changed"})
     assert not verify_message(alice_key.publickey(), {**msg, "from": "mallory"})
     assert env["store"].get(msg["id"])["signature"] == msg["signature"]
- 
+    assert len(msg["msg_id"]) == 32 and isinstance(msg["signed_at"], int)
+    assert not verify_message(alice_key.publickey(), {**msg, "msg_id": "0" * 32})
+    assert not verify_message(alice_key.publickey(), {**msg, "signed_at": msg["signed_at"] + 1})
+
+
+def test_offline_signed_message_verifies_and_its_replay_is_rejected(env):
+    alice_key = public_key.generate_keypair()
+    env["client"]().register("bob", BOB_PW)          # bob is offline
+    alice = env["client"]("alice", ALICE_PW)
+    alice.send_message("bob", "pay 10", signing_key=alice_key)
+    bob = env["client"]("bob", BOB_PW, register=False)   # delivered from storage at login
+    msg = bob.receive(timeout=5)
+    assert msg["body"] == "pay 10" and verify_message(alice_key.publickey(), msg)
+    guard = ReplayGuard()
+    assert guard.check(msg) is None                  # first time: accepted
+    assert guard.check(dict(msg)) == "replayed"      # the same message again: refused
+
  
 def test_no_plaintext_on_the_wire_or_in_the_db(env):
     secret = "the vault code is 4817-2290"
@@ -218,4 +234,4 @@ def test_tampered_connection_is_dropped_others_unaffected(env):
     assert bob.receive(timeout=0.5) is None          # the replay was never delivered
     alice.send_message("bob", "still works")
     assert bob.receive(timeout=5)["body"] == "still works"
- 
+ 
