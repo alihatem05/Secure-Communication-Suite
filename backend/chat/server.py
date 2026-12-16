@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from backend.chat.api.server_router import router as chat_router
+from backend.chat.api.controllers.chat_controller import router as chat_router
 from backend.chat.crypto.key_manager import create_application_key_manager
 from backend.chat.models.base import Base
 from backend.chat.server_tcp import start_tcp_server

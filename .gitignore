@@ -18,9 +18,3 @@ frontend/dist/
 # OS / editor
 .DS_Store
 .vscode/
-
-keystore/
-
-# Authentication user data
-data/users.json
-data/.users-*.json

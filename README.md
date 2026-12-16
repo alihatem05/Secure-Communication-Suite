@@ -42,7 +42,6 @@ The client validates browser logins against users stored in `client_app.db`. Aft
 
 ```text
 backend/
-  .env.example                 Local configuration template
   config.py                    Database, URL, and TCP settings
   database.py                  Per-service database engine/session creation
   requirements.txt             Python dependencies
@@ -53,12 +52,10 @@ backend/
     server_tcp.py              HMAC-verified TCP message handler
     crypto/
       hashing.py               Canonical message HMAC generation and verification
-      key_manager.py           Application key-manager initialization
+      key_manager.py           Persistent JWT and HMAC key storage
     net/
       framing.py               Length-prefixed JSON frame helpers
     api/
-      client_router.py         Client HTTP routes
-      server_router.py         Server message and inbox routes
       controllers/
         client_controller.py   Local login, JWT validation, and TCP forwarding
         chat_controller.py     Server persistence and inbox broadcasting
@@ -73,22 +70,22 @@ backend/
       auth_service.py          Client-side credential lookup
       jwt.py                   JWT creation and validation with a managed key
       password.py              Existing bcrypt verification and hashing
-scripts/
-  seed_users.py                Add demo users to the client database
+seed_users.py                  Add demo users to the client database
 frontend/
   login/                       Login HTML, JavaScript, and CSS
   client/                      Message composer HTML, JavaScript, and CSS
   server/                      Inbox HTML, JavaScript, and CSS
-legacy/                         Retired shared-database and WebSocket code
+tests/
+  test_key_manager.py          Persistent key storage tests
 .gitignore
 README.md
 ```
 
-The key manager stores the JWT signing key and message HMAC key under `backend/keystore/` by default. Both local services use this same directory. Set `KEY_STORE_DIR` when the services need a different shared, access-controlled location. The key files are generated on first startup, stored as raw key material with filesystem access controls (not encrypted at rest), and must not be deleted or replaced while tokens or messages are in use. Existing `JWT_SECRET` values are used only to seed the managed JWT key when no key file exists. `secure_comm_suite.py` remains a separate demo of the AES/RSA utilities; the active chat path does not use those encryption methods.
+The key manager stores the JWT signing key and message HMAC key under `backend/keystore/` by default. Both local services use this same directory. Set `KEY_STORE_DIR` when the services need a different shared location, and restrict access to that directory. The key files are generated on first startup and stored as raw key material, not encrypted at rest; do not delete or replace them while tokens or messages are in use. Existing `JWT_SECRET` values are used only to seed the managed JWT key when no key file exists.
 
 ## Configuration
 
-The app loads `backend/.env`. Copy `backend\.env.example` there if you do not already have a local environment file. A persistent JWT signing key is generated automatically; optionally set `JWT_SECRET` once to bootstrap the key from an existing deployment.
+The app loads `backend/.env`. Create that file with the settings below if it does not exist. A persistent JWT signing key is generated automatically; optionally set `JWT_SECRET` once to bootstrap the key from an existing deployment.
 
 ```dotenv
 SERVER_DATABASE_URL=sqlite+aiosqlite:///./backend/server_app.db
@@ -113,13 +110,13 @@ python -m venv .venv
 python -m pip install -r backend\requirements.txt
 ```
 
-Seed the client database with demo login accounts:
+Create the accounts configured in the seed script:
 
 ```powershell
-python -m scripts.seed_users
+python seed_users.py
 ```
 
-The local demo credentials are `alice` / `alice-password` and `bob` / `bob-password`. They are for local development only.
+Use the usernames and passwords configured in `seed_users.py` to log in. These accounts are for local development only.
 
 Start the server first so its TCP listener is ready:
 
