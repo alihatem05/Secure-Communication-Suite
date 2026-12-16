@@ -1,8 +1,9 @@
 from sqlalchemy import String
 from sqlalchemy.orm import Mapped, mapped_column
-from backend.chat.models.base import BaseModel
+from backend.chat.models.base import ClientBaseModel
 
-class User(BaseModel):
+
+class User(ClientBaseModel):
     __tablename__ = "users"
 
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)

@@ -1,0 +1,136 @@
+from datetime import datetime, timezone
+from uuid import uuid4
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from backend.chat.client_tcp import ServerConnection, connections_lock, server_connections
+from backend.chat.schemas.auth import LoginRequest, TokenResponse
+from backend.chat.schemas.chat import MessageSubmission
+from backend.chat.services.auth.auth_service import authenticate_user
+from backend.chat.services.auth.jwt import create_access_token, decode_access_token
+from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
+
+router = APIRouter()
+bearer_scheme = HTTPBearer(auto_error=False)
+
+async def get_current_username(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> str:
+    username = decode_access_token(credentials.credentials) if credentials else None
+    if username is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return username
+
+
+async def _discard(username: str, connection: ServerConnection) -> None:
+    async with connections_lock:
+        if server_connections.get(username) is connection:
+            del server_connections[username]
+    await connection.close()
+
+
+@router.post("/login", response_model=TokenResponse)
+async def login(credentials: LoginRequest, request: Request) -> TokenResponse:
+    username = credentials.username.strip()
+    async with request.app.state.session_factory() as session:
+        user = await authenticate_user(session, username, credentials.password)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+
+    access_token = create_access_token(username)
+
+    connection = ServerConnection(SERVER_TCP_HOST, SERVER_TCP_PORT)
+    try:
+        await connection.connect(username)
+    except ConnectionError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The server TCP listener is unavailable.",
+        ) from error
+
+    async with connections_lock:
+        previous = server_connections.get(username)
+        server_connections[username] = connection
+    if previous is not None:
+        await previous.close()
+
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        username=username,
+        display_name=user.display_name,
+    )
+
+
+@router.get("/me")
+async def get_current_user(username: str = Depends(get_current_username)):
+    if username not in server_connections:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Please log in again.",
+        )
+    return {"username": username, "display_name": username}
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    username: str = Depends(get_current_username),
+) -> Response:
+    async with connections_lock:
+        connection = server_connections.pop(username, None)
+    if connection is not None:
+        await connection.close()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/messages")
+async def send_message(message: MessageSubmission, username: str = Depends(get_current_username)):
+    connection = server_connections.get(username)
+    if connection is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The server connection is unavailable. Please log in again.",
+        )
+
+    message_id = str(uuid4())
+    timestamp = datetime.now(timezone.utc)
+    payload = {
+        "type": "message",
+        "id": message_id,
+        "sender": username,
+        "text": message.text,
+        "timestamp": timestamp.isoformat(),
+        "recipient": message.recipient,
+    }
+
+    try:
+        response = await connection.request(payload)
+    except ConnectionError as error:
+        await _discard(username, connection)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The server connection failed. Please log in again.",
+        ) from error
+
+    if response.get("type") == "error":
+        raise HTTPException(
+            status_code=(
+                status.HTTP_422_UNPROCESSABLE_ENTITY
+                if response.get("code") == "invalid_message"
+                else status.HTTP_502_BAD_GATEWAY
+            ),
+            detail=response.get("detail", "The server rejected the message."),
+        )
+    if response.get("id") != message_id:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The server returned an invalid message acknowledgement.",
+        )
+
+    return {"id": message_id, "status": "sent"}

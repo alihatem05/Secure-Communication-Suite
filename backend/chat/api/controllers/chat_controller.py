@@ -1,21 +1,28 @@
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends
+from datetime import timezone
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from backend.chat.dependencies.auth import get_current_user
 from backend.chat.models.message import ChatMessageRecord
-from backend.chat.models.user import User
-from backend.chat.schemas.chat import ChatMessage, IncomingMessage
+from backend.chat.schemas.chat import ChatMessage
 from backend.database import get_db
 
 router = APIRouter()
+inbox_connections: set[WebSocket] = set()
+
 
 def serialize_message(record: ChatMessageRecord) -> ChatMessage:
     timestamp = record.timestamp
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
-    return ChatMessage(id=record.id, sender=record.sender, text=record.text, timestamp=timestamp)
+    return ChatMessage(
+        id=record.id,
+        sender=record.sender,
+        recipient=record.recipient,
+        text=record.text,
+        timestamp=timestamp,
+    )
 
 
 async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
@@ -23,19 +30,33 @@ async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
     if timestamp.tzinfo is not None:
         timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
 
-    statement = insert(ChatMessageRecord).values(id=message.id, sender=message.sender, text=message.text, timestamp=timestamp)
+    statement = insert(ChatMessageRecord).values(
+        id=message.id,
+        sender=message.sender,
+        recipient=message.recipient,
+        text=message.text,
+        timestamp=timestamp,
+    )
     await db.execute(statement.on_conflict_do_nothing(index_elements=["id"]))
     await db.commit()
 
-    result = await db.execute(select(ChatMessageRecord).where(ChatMessageRecord.id == message.id))
-    record = result.scalar_one()
-    return serialize_message(record)
+    result = await db.execute(
+        select(ChatMessageRecord).where(ChatMessageRecord.id == message.id)
+    )
+    return serialize_message(result.scalar_one())
 
 
-@router.get("/messages", response_model=list[ChatMessage])
-async def get_messages(
-    db: AsyncSession = Depends(get_db),
-) -> list[ChatMessage]:
+async def broadcast_message(message: ChatMessage) -> None:
+    event = {"type": "new_message", "message": jsonable_encoder(message)}
+    for connection in tuple(inbox_connections):
+        try:
+            await connection.send_json(event)
+        except (RuntimeError, WebSocketDisconnect):
+            inbox_connections.discard(connection)
+
+
+@router.get("/api/messages", response_model=list[ChatMessage])
+async def get_messages(db: AsyncSession = Depends(get_db)) -> list[ChatMessage]:
     result = await db.execute(
         select(ChatMessageRecord).order_by(
             ChatMessageRecord.timestamp,
@@ -45,18 +66,34 @@ async def get_messages(
     return [serialize_message(record) for record in result.scalars()]
 
 
-@router.post("/incoming", response_model=ChatMessage)
-async def receive_message(
-    message: IncomingMessage,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> ChatMessage:
-    return await store_message(
-        db,
-        ChatMessage(
-            id=message.id,
-            sender=user.username,
-            text=message.text,
-            timestamp=message.timestamp,
-        ),
-    )
+@router.websocket("/ws/inbox")
+async def inbox_websocket(websocket: WebSocket):
+    await websocket.accept()
+    inbox_connections.add(websocket)
+    try:
+        session_factory = websocket.app.state.session_factory
+        async with session_factory() as db:
+            result = await db.execute(
+                select(ChatMessageRecord).order_by(
+                    ChatMessageRecord.timestamp,
+                    ChatMessageRecord.id,
+                )
+            )
+            messages = [
+                serialize_message(record) for record in result.scalars()
+            ]
+
+        await websocket.send_json(
+            {
+                "type": "history",
+                "messages": jsonable_encoder(messages),
+            }
+        )
+        while True:
+            event = await websocket.receive()
+            if event["type"] == "websocket.disconnect":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        inbox_connections.discard(websocket)

@@ -37,7 +37,6 @@ button, input { font: inherit; }
 
 .error-text { color: var(--danger); font-size: 0.875rem; }
 
-/* ---- login.css (unchanged from the React version) ---- */
 .login-page {
   display: grid;
   grid-template-columns: 1fr 1fr;

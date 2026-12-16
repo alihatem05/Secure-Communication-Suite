@@ -128,16 +128,25 @@ button, input, textarea { font: inherit; }
 
 .composer label { font-weight: 500; }
 
+.composer input,
 .composer textarea {
   width: 100%;
-  min-height: 85px;
   padding: 10px 12px;
-  resize: none;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--paper);
   color: var(--ink);
 }
+.composer input {
+  min-height: 44px;
+}
+
+.composer textarea {
+  min-height: 85px;
+  resize: none;
+}
+
+.composer input:focus,
 .composer textarea:focus {
   outline: none;
   border-color: var(--accent);

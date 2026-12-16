@@ -1,65 +1,46 @@
+import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
-from urllib.parse import urlsplit
-import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from backend.chat.api.router import chat_router
-from backend.config import (
-    CLIENT_URL,
-    DATABASE_URL,
-    SERVER_PAGE_DIR,
-    SERVER_URL,
-)
-from backend.database import init_db
-
-app_engine = create_async_engine(DATABASE_URL)
-session_factory = async_sessionmaker(app_engine, expire_on_commit=False)
-
+from backend.chat.api.server_router import router as chat_router
+from backend.chat.models.base import Base
+from backend.chat.server_tcp import start_tcp_server
+from backend.config import CLIENT_URL, SERVER_DATABASE_URL, SERVER_PAGE_DIR
+from backend.database import init_db, make_engine_and_session
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    await init_db(app_engine)
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    engine, session_factory = make_engine_and_session(SERVER_DATABASE_URL)
+    app.state.session_factory = session_factory
+    tcp_server: asyncio.Server | None = None
     try:
+        await init_db(engine, Base.metadata)
+        tcp_server = await start_tcp_server(app)
         yield
     finally:
-        await app_engine.dispose()
-
+        if tcp_server is not None:
+            tcp_server.close()
+            await tcp_server.wait_closed()
+        await engine.dispose()
 
 app = FastAPI(title="Server Chat", lifespan=lifespan)
-app.state.session_factory = session_factory
-app.add_middleware(CORSMiddleware, allow_origins=[CLIENT_URL], allow_methods=["*"], allow_headers=["*"])
-app.mount("/static/server", StaticFiles(directory=str(SERVER_PAGE_DIR)), name="server-static")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[CLIENT_URL],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 app.include_router(chat_router)
-
+app.mount("/static/server", StaticFiles(directory=SERVER_PAGE_DIR), name="server-static")
 
 @app.get("/", include_in_schema=False)
-async def home_page() -> FileResponse:
-    return FileResponse(SERVER_PAGE_DIR / "index.html")
-
-
 @app.get("/chat", include_in_schema=False)
-async def chat_page() -> FileResponse:
+async def inbox_page() -> FileResponse:
     return FileResponse(SERVER_PAGE_DIR / "index.html")
-
 
 @app.get("/api/info")
 async def get_info() -> dict[str, str]:
     return {"name": "Server", "role": "server", "server_url": ""}
-
-
-def main() -> None:
-    address = urlsplit(SERVER_URL)
-    if (
-        address.scheme not in {"http", "https"}
-        or not address.hostname
-        or address.path not in {"", "/"}
-    ):
-        raise ValueError("SERVER_URL must be an absolute http(s) URL.")
-    uvicorn.run(app, host=address.hostname, port=address.port or (443 if address.scheme == "https" else 80),)
-
-if __name__ == "__main__":
-    main()

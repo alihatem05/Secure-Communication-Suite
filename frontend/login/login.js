@@ -34,7 +34,7 @@ loginForm.addEventListener("submit", async (event) => {
   showError(null);
   setPending(true);
   try {
-    const response = await fetch("/api/auth/login", {
+    const response = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(credentials),
@@ -61,7 +61,7 @@ async function redirectIfLoggedIn() {
   if (!token) return;
 
   try {
-    const response = await fetch("/api/auth/me", {
+    const response = await fetch("/api/me", {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (response.ok) {

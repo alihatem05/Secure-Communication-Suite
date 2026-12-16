@@ -1,6 +1,9 @@
 const messageList = document.querySelector("#messages");
 const emptyState = document.querySelector("#empty-state");
 const connectionStatus = document.querySelector("#connection-status");
+const socketProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+const socket = new WebSocket(`${socketProtocol}//${window.location.host}/ws/inbox`);
+const messagesById = new Map();
 
 function renderMessages(messages) {
   messageList.replaceChildren();
@@ -14,7 +17,7 @@ function renderMessages(messages) {
     heading.className = "message-heading";
 
     const sender = document.createElement("strong");
-    sender.textContent = message.sender;
+    sender.textContent = `${message.sender} to ${message.recipient}`;
 
     const time = document.createElement("time");
     const sentAt = new Date(message.timestamp);
@@ -33,21 +36,46 @@ function renderMessages(messages) {
   }
 }
 
-async function refreshMessages() {
-  try {
-    const response = await fetch("/api/messages");
-    if (!response.ok) {
-      throw new Error(`Server returned ${response.status}`);
-    }
-    renderMessages(await response.json());
-    connectionStatus.textContent = "Connected";
-    connectionStatus.classList.add("online");
-  } catch (error) {
-    connectionStatus.textContent = "Chat server unavailable";
-    connectionStatus.classList.remove("online");
-    console.error("Could not load messages:", error);
+function addMessages(messages) {
+  for (const message of messages) {
+    messagesById.set(message.id, message);
   }
+  const orderedMessages = [...messagesById.values()].sort(
+    (first, second) =>
+      new Date(first.timestamp) - new Date(second.timestamp) ||
+      first.id.localeCompare(second.id),
+  );
+  renderMessages(orderedMessages);
 }
 
-refreshMessages();
-window.setInterval(refreshMessages, 1500);
+socket.addEventListener("open", () => {
+  connectionStatus.textContent = "Connected";
+  connectionStatus.classList.add("online");
+});
+
+socket.addEventListener("message", (event) => {
+  let update;
+  try {
+    update = JSON.parse(event.data);
+  } catch (error) {
+    connectionStatus.textContent = "Received an invalid server response";
+    console.error("Could not parse server update:", error);
+    return;
+  }
+
+  if (update.type === "history") {
+    addMessages(update.messages);
+  } else if (update.type === "new_message") {
+    addMessages([update.message]);
+  }
+});
+
+socket.addEventListener("close", () => {
+  connectionStatus.textContent = "Disconnected from server";
+  connectionStatus.classList.remove("online");
+});
+
+socket.addEventListener("error", () => {
+  connectionStatus.textContent = "Could not connect to server";
+  connectionStatus.classList.remove("online");
+});
