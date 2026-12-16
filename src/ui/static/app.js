@@ -14,6 +14,7 @@ const el = (tag, cls, text) => {
 let state = null;           // last state from the bridge
 let active = null;          // open conversation
 let authMode = "login";
+let passwordScreen = false;  // showing the change-password form
 const unread = {};
 
 // ---------------------------------------------------------------- bridge calls
@@ -48,7 +49,7 @@ async function guarded(errId, fn, button) {
 
 // ---------------------------------------------------------------- rendering
 function setScreen(name) {
-  for (const s of ["connect", "auth", "chat"]) {
+  for (const s of ["connect", "auth", "chat", "password"]) {
     $(`screen-${s}`).classList.toggle("hidden", s !== name);
   }
 }
@@ -65,6 +66,8 @@ function render() {
   pu.textContent = user ? user.username : "";
   pu.className = user ? "pill user" : "pill user hidden";
   $("btn-logout").classList.toggle("hidden", !user);
+  $("btn-password").classList.toggle("hidden", !user);
+  if (!user) passwordScreen = false;
   $("btn-disconnect").classList.toggle("hidden", !connected);
 
   if (!connected) {
@@ -75,6 +78,8 @@ function render() {
   } else if (!user) {
     setScreen("auth");
     renderServerCard();
+  } else if (passwordScreen) {
+    setScreen("password");
   } else {
     setScreen("chat");
     renderContacts();
@@ -126,6 +131,7 @@ const BADGES = {
   stale: ["Signature too old!", "danger"],
   unsigned: ["Unsigned", "warn"],
   "no-key": ["Signed · sender key unknown", "warn"],
+  "key-changed": ["Sender's key changed!", "danger"],
 };
 
 function messageNode(m) {
@@ -322,6 +328,36 @@ function checkPolicy() {
   }, 200);
 }
 
+let newPolicyTimer = null;
+function checkNewPolicy() {
+  clearTimeout(newPolicyTimer);
+  newPolicyTimer = setTimeout(async () => {
+    const password = $("in-new-pass").value;
+    const list = $("policy-new");
+    list.replaceChildren();
+    if (!password) {
+      list.append(el("li", "", "At least 15 characters. A few random words work well."));
+      return;
+    }
+    try {
+      const username = state && state.user ? state.user.username : "";
+      const { problems } = await api("/api/password-check", { username, password });
+      if (!problems.length) list.append(el("li", "good", "✓ Meets the password policy"));
+      for (const p of problems) list.append(el("li", "bad", `✗ Password ${p}`));
+    } catch { /* ignore */ }
+  }, 200);
+}
+
+function showPasswordScreen(show) {
+  passwordScreen = show;
+  showMsg("err-password", "");
+  showMsg("ok-password", "");
+  $("in-old-pass").value = "";
+  $("in-new-pass").value = "";
+  checkNewPolicy();
+  render();
+}
+
 function wire() {
   $("form-connect").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -350,6 +386,22 @@ function wire() {
     active = null;
     render();
   }));
+
+  $("btn-password").addEventListener("click", () => showPasswordScreen(true));
+  $("btn-password-back").addEventListener("click", () => showPasswordScreen(false));
+  $("in-new-pass").addEventListener("input", checkNewPolicy);
+  $("form-password").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const body = { old_password: $("in-old-pass").value, new_password: $("in-new-pass").value };
+    guarded("err-password", async () => {
+      showMsg("ok-password", "");
+      state = await api("/api/change-password", body);
+      $("in-old-pass").value = "";
+      $("in-new-pass").value = "";
+      render();
+      showMsg("ok-password", "Password changed. Use the new password from now on.");
+    }, e.submitter);
+  });
 
   $("tab-login").addEventListener("click", () => setAuthMode("login"));
   $("tab-register").addEventListener("click", () => setAuthMode("register"));

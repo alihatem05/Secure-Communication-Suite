@@ -201,15 +201,40 @@ class AuthService:
         return self.tokens.issue(user.user_id, method="password",
                                  session_version=user.session_version)
  
-    def change_password(self, username: str, old_password: str, new_password: str) -> None:
-        """Change the password. Every token issued before the change stops working."""
+    def change_password(self, username: str, old_password: str, new_password: str) -> str:
+        """Change the password. Every token issued before the change stops working.
+
+        Returns a new token for the user, so the session that made the change can
+        carry on. The user's private signing key is kept by the client, encrypted with
+        the password, so the client must re-encrypt it too (KeyManager.change_password).
+        """
         with self._lock:
             user = self._check_password(username, old_password)
             problems = password_problems(new_password, user.username)
             if problems:
                 raise WeakPassword("password " + "; ".join(problems))
-            self.store.update(replace(user, password_hash=hash_password(new_password),
-                                      session_version=user.session_version + 1))
+            user = replace(user, password_hash=hash_password(new_password),
+                           session_version=user.session_version + 1)
+            self.store.update(user)
+        return self.tokens.issue(user.user_id, method="password",
+                                 session_version=user.session_version)
+
+    # ---------------------------------------------------------------- public keys
+    def set_public_key(self, user_id: str, public_key_pem: str) -> bool:
+        """Register the user's signing public key (PEM). True if it changed."""
+        with self._lock:
+            user = self.store.get_by_id(user_id)
+            if user is None:
+                raise InvalidCredentials("unknown user")
+            if user.public_key == public_key_pem:
+                return False
+            self.store.update(replace(user, public_key=public_key_pem))
+            return True
+
+    def public_key_of(self, username: str) -> str | None:
+        """The registered public key (PEM) of a user, or None."""
+        user = self.store.get(normalize_username(username))
+        return user.public_key if user else None
  
     # ---------------------------------------------------------------- sessions
     def verify_token(self, token: str) -> str | None:

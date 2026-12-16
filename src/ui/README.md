@@ -8,7 +8,7 @@ Server-Sent Events. Only the Python standard library is used; there is nothing n
 to install.
 
 ```
-browser page  --HTTP + SSE, 127.0.0.1 only-->  bridge (ChatClient)  --secure-chat-v1 TCP-->  ChatServer
+browser page  --HTTP + SSE, 127.0.0.1 only-->  bridge (ChatClient)  --secure-chat-v2 TCP-->  ChatServer
 ```
 
 ## Run a demo (three terminals, from the repo root)
@@ -52,10 +52,24 @@ click Connect. The page refuses the new key.
 ## Signing keys
 
 On login the bridge unlocks (or creates on first login) the user's RSA key pair with
-`KeyManager` in `data/keys/users/`, protected by the login password. Incoming
-signatures are checked with the sender's public key from that folder. That works
-because both users run from the same repo in the demo. With separate machines you
-would exchange public keys, and compare fingerprints, out of band.
+`KeyManager` in `data/keys/users/`, protected by the login password, and registers
+the public key with the server. The server refuses unsigned messages and checks every
+signature before storing a message.
+
+Incoming signatures are checked again here, with the sender's public key fetched from
+the server. The first key seen for each contact is pinned in
+`data/contacts/<username>.json`; if the server later gives a different key, the
+message gets a **Sender's key changed!** badge. These are server-vouched keys with
+pinning, not a full PKI: compare a contact's fingerprint with them to be sure.
+
+## Account
+
+- **Change password** (top right) changes it on the server, which invalidates every
+  older session token, and re-encrypts the private key file with the new password.
+- **Log out** ends the connection, so its session keys are discarded; the bridge then
+  reconnects with a fresh handshake for the next login.
+- If the session expires, the server closes the connection; the bridge reconnects
+  and asks you to log in again.
 
 ## Limits
 

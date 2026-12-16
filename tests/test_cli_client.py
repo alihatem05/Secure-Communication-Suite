@@ -25,6 +25,14 @@ def fast_hashing(monkeypatch):
     monkeypatch.setattr(password_utils, "DEFAULT_ITERATIONS", 1_000)
 
 
+@pytest.fixture(autouse=True)
+def cli_data_dir(tmp_path, monkeypatch):
+    """The CLI keeps its signing key and seen ids here, not in the real data/."""
+    path = tmp_path / "cli-data"
+    monkeypatch.setattr(cli, "DEFAULT_DATA_DIR", path)
+    return path
+
+
 @pytest.fixture(scope="module")
 def server_key():
     return public_key.generate_keypair()
@@ -40,7 +48,7 @@ def server(tmp_path, server_key):
 
 
 @pytest.fixture
-def other(server):
+def other(server, keys):
     """Another logged-in user (bob), using the normal ChatClient."""
     made = []
 
@@ -50,6 +58,7 @@ def other(server):
         if register:
             c.register(name, password)
         c.login(name, password)
+        c.set_public_key(keys(name))
         made.append(c)
         return c
     yield make
@@ -191,3 +200,42 @@ def test_connection_closed_by_server_while_typing(server, monkeypatch):
                                   "never sent"])
     run_cli(server)
     assert "connection closed by the server" in script.output
+
+
+# ----------------------------------------------------------------------------
+# Signing (review issue 5): the CLI signs too, and checks what it receives
+# ----------------------------------------------------------------------------
+
+def test_cli_signs_its_messages_with_a_registered_key(server, other, monkeypatch,
+                                                      cli_data_dir):
+    from net.client import verify_message
+    bob = other()
+    script = Script(monkeypatch, ["alice", "y", "bob: signed from the CLI", ""])
+    run_cli(server)
+    assert "Your signing key:" in script.output
+    assert (cli_data_dir / "keys" / "users" / "alice.pem").exists()
+    msg = bob.receive(timeout=5)
+    alice_key, fp = bob.get_public_key("alice")          # registered with the server
+    assert verify_message(alice_key, msg) and fp in script.output
+
+
+def test_cli_checks_signatures_on_incoming_messages(server, other, monkeypatch):
+    bob = other()
+    script = None
+
+    def bob_writes():
+        bob.send_message("alice", "verified hello")
+        assert script.wait_for("verified hello")
+
+    script = Script(monkeypatch, ["alice", "y", bob_writes, ""])
+    run_cli(server)
+    assert "[bob] verified hello   (signature verified)" in script.output
+
+
+def test_cli_key_file_with_another_password_is_an_error(server, monkeypatch, cli_data_dir):
+    from keys.key_manager import KeyManager
+    KeyManager(cli_data_dir / "keys" / "users").create_keys("alice", "some other password 1")
+    script = Script(monkeypatch, ["alice", "y"])
+    with pytest.raises(SystemExit) as exc:
+        run_cli(server)
+    assert exc.value.code == 1 and "wrong password or corrupted key file" in script.output

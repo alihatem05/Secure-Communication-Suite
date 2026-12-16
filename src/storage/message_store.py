@@ -7,6 +7,7 @@
 - Sender and recipient names stay in clear so the server can look messages up.
 - A signed message also keeps its msg_id and signed_at (from the sender's signature),
   so the recipient can still check the signature and replays after offline delivery.
+  The same msg_id from the same sender is refused a second time (DuplicateMessageId).
 - The storage key lives in its own file (data/storage.key by default), created on
   first run. Keep it off any backup that also holds the database.
 """
@@ -28,6 +29,10 @@ log = logging.getLogger("storage.message_store")
  
 class MessageStoreError(Exception):
     """A stored message could not be decrypted (wrong key, or the row was tampered with)."""
+
+
+class DuplicateMessageId(ValueError):
+    """This sender already stored a message with this msg_id (a resent signed message)."""
  
  
 def load_or_create_storage_key(path: str | os.PathLike = DEFAULT_KEY_FILE) -> bytes:
@@ -86,15 +91,23 @@ class MessageStore:
             for name, sql_type in (("msg_id", "TEXT"), ("signed_at", "INTEGER")):
                 if name not in columns:
                     self._db.execute(f"ALTER TABLE messages ADD COLUMN {name} {sql_type}")
+            self._db.execute("CREATE INDEX IF NOT EXISTS messages_sender_msg_id "
+                             "ON messages (sender, msg_id)")
  
     def save(self, sender: str, recipient: str, body: str,
              signature: str | None = None, msg_id: str | None = None,
              signed_at: int | None = None) -> dict:
-        """Encrypt and store a message. Returns it as a dict (with its new id)."""
+        """Encrypt and store a message. Returns it as a dict (with its new id).
+
+        Raises DuplicateMessageId if this sender already stored this msg_id."""
         created_at = time.time()
         blob = block_cipher.encrypt(self._key, body.encode("utf-8"),
                                     _aad(sender, recipient, created_at))
         with self._lock, self._db:
+            if msg_id is not None and self._db.execute(
+                    "SELECT 1 FROM messages WHERE sender = ? AND msg_id = ?",
+                    (sender, msg_id)).fetchone():
+                raise DuplicateMessageId(f"message id {msg_id} was already sent")
             cur = self._db.execute(
                 "INSERT INTO messages (sender, recipient, created_at, body, signature, "
                 "msg_id, signed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",

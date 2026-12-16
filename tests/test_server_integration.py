@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
  
 from authentication import AuthService, JsonUserStore, password_utils  # noqa: E402
 from crypto import block_cipher, public_key  # noqa: E402
-from net.client import ChatClient, ReplayGuard, ServerError, verify_message  # noqa: E402
+from net.client import (ChatClient, ReplayGuard, ServerError, sign_message,  # noqa: E402
+                        verify_message)
 from net.protocol import MSG  # noqa: E402
 from net.server import ChatServer  # noqa: E402
 from storage.message_store import MessageStore  # noqa: E402
@@ -76,7 +77,7 @@ class WireTap:
  
  
 @pytest.fixture
-def env(tmp_path, server_key):
+def env(tmp_path, server_key, keys):
     auth = AuthService(token_secret=b"s" * 32, store=JsonUserStore(tmp_path / "users.json"))
     store = MessageStore(block_cipher.generate_key(), tmp_path / "messages.db")
     server = ChatServer(server_key, auth, store)
@@ -92,6 +93,7 @@ def env(tmp_path, server_key):
             if register:
                 c.register(username, password)
             c.login(username, password)
+            c.set_public_key(keys(username))     # the server requires signed messages
         return c
  
     yield {"server": server, "store": store, "tap": tap, "client": new_client,
@@ -166,15 +168,18 @@ def test_logout_ends_chat(env):
     env["client"]("bob", BOB_PW)
     old_token = alice.token
     alice.logout()
-    with pytest.raises(ServerError):
+    with pytest.raises(OSError):                     # the connection itself is gone
         alice._request(MSG, token=old_token, to="bob", body="after logout")
+    other = env["client"]("mallory", MALLORY_PW)     # and the token is revoked
+    with pytest.raises(ServerError, match="not logged in"):
+        other._request(MSG, token=old_token, to="bob", body="after logout")
  
  
-def test_signed_message_verifies_end_to_end(env):
-    alice_key = public_key.generate_keypair()
+def test_signed_message_verifies_end_to_end(env, keys):
+    alice_key = keys("alice")
     alice = env["client"]("alice", ALICE_PW)
     bob = env["client"]("bob", BOB_PW)
-    alice.send_message("bob", "signed hello", signing_key=alice_key)
+    alice.send_message("bob", "signed hello")
     msg = bob.receive(timeout=5)
     assert verify_message(alice_key.publickey(), msg)
     assert not verify_message(alice_key.publickey(), {**msg, "body": "changed"})
@@ -185,11 +190,11 @@ def test_signed_message_verifies_end_to_end(env):
     assert not verify_message(alice_key.publickey(), {**msg, "signed_at": msg["signed_at"] + 1})
 
 
-def test_offline_signed_message_verifies_and_its_replay_is_rejected(env):
-    alice_key = public_key.generate_keypair()
+def test_offline_signed_message_verifies_and_its_replay_is_rejected(env, keys):
+    alice_key = keys("alice")
     env["client"]().register("bob", BOB_PW)          # bob is offline
     alice = env["client"]("alice", ALICE_PW)
-    alice.send_message("bob", "pay 10", signing_key=alice_key)
+    alice.send_message("bob", "pay 10")
     bob = env["client"]("bob", BOB_PW, register=False)   # delivered from storage at login
     msg = bob.receive(timeout=5)
     assert msg["body"] == "pay 10" and verify_message(alice_key.publickey(), msg)
@@ -218,14 +223,15 @@ def test_no_plaintext_on_the_wire_or_in_the_db(env):
     assert b"alice" in db_bytes                       # names are stored, bodies are not
  
  
-def test_tampered_connection_is_dropped_others_unaffected(env):
+def test_tampered_connection_is_dropped_others_unaffected(env, keys):
     alice = env["client"]("alice", ALICE_PW)
     bob = env["client"]("bob", BOB_PW)
     mallory = env["client"]("mallory", MALLORY_PW)
     # replay mallory's last frame by hand: the server must close her connection
     from net.protocol import encode_message, send_frame
+    signed = sign_message(keys("mallory"), "mallory", "bob", "x")
     frame = mallory.channel._cipher.seal(encode_message(MSG, token=mallory.token,
-                                                        to="bob", body="x"))
+                                                        to="bob", body="x", **signed))
     send_frame(mallory.channel.sock, frame)
     send_frame(mallory.channel.sock, frame)          # replay
     assert bob.receive(timeout=5)["body"] == "x"     # first copy is fine

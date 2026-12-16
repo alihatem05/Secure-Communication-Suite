@@ -28,6 +28,8 @@ class UserRecord:
     failed_attempts: int = 0
     locked_until: float = 0.0
     session_version: int = 0      # raised on password change; old tokens stop working
+    public_key: str | None = None  # the user's RSA public key (PEM) for message
+                                   # signatures, registered after login
  
  
 def new_user_id() -> str:

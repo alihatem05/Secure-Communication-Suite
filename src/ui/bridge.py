@@ -7,7 +7,7 @@ plain JSON over HTTP, and live events come back over Server-Sent Events (SSE).
     browser page  --HTTP/SSE, localhost only-->  bridge (this file)
                                                     |  ChatClient
                                                     v
-                                     encrypted TCP (secure-chat-v1)  -->  ChatServer
+                                     encrypted TCP (secure-chat-v2)  -->  ChatServer
 
 What the page never sees:
 - the session token (ChatClient keeps it and adds it to every MSG itself),
@@ -22,13 +22,22 @@ Other protections:
 - Strict Content-Security-Policy; the page builds all text with textContent.
 
 Message signatures: on login the bridge loads (or creates) the user's RSA key pair
-with KeyManager in data/keys/users/, protected by the login password. Outgoing
-messages are signed; incoming ones are checked against the sender's public key from
-the same folder (a stand-in for a real key directory: compare the fingerprint the
-page shows with your contact before trusting it). A ReplayGuard per logged-in user
-refuses a signed message that was already received or whose timestamp is too old.
-Its list of seen message ids is saved in data/seen/<username>.json, so a replay is
-still refused after the bridge restarts.
+with KeyManager in data/keys/users/, protected by the login password, and registers
+the public half with the server. Outgoing messages are signed (the server checks the
+signature before storing). Incoming ones are checked again here, against the
+sender's public key fetched FROM THE SERVER. The first key seen for each contact is
+pinned in data/contacts/<username>.json (trust on first use, like the server's
+key); if the server later hands out a different key for that contact, the message is
+flagged "key-changed". This is server-vouched keys plus pinning, not a full PKI:
+compare a contact's fingerprint with them in person to be sure.
+A ReplayGuard per logged-in user refuses a signed message that was already received
+or whose timestamp is too old. Its list of seen message ids is saved in
+data/seen/<username>.json, so a replay is still refused after the bridge restarts.
+
+Logging out ends the connection (the server closes it), so its AES session keys are
+gone; the bridge then reconnects with a fresh handshake, ready for the next login.
+Changing the password changes it on the server and re-encrypts the local private
+key file with the new password, so the signing key keeps working.
 
 Run it:   python app.py ui --port 8001         (from the repo root)
 """
@@ -107,8 +116,8 @@ def describe_frame(plaintext: bytes) -> str:
 # Pinned server fingerprints
 # ============================================================================
 
-class KnownServers:
-    """host:port -> pinned fingerprint, in a small JSON file."""
+class PinFile:
+    """name -> pinned fingerprint, in a small JSON file."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -121,21 +130,31 @@ class KnownServers:
         except (OSError, ValueError):
             return {}
 
-    def get(self, host: str, port: int) -> str | None:
+    def get_pin(self, name: str) -> str | None:
         with self._lock:
-            return self._load().get(f"{host}:{port}")
+            return self._load().get(name)
 
-    def set(self, host: str, port: int, fingerprint: str | None) -> None:
+    def set_pin(self, name: str, fingerprint: str | None) -> None:
         with self._lock:
             data = self._load()
             if fingerprint is None:
-                data.pop(f"{host}:{port}", None)
+                data.pop(name, None)
             else:
-                data[f"{host}:{port}"] = fingerprint
+                data[name] = fingerprint
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=2), "utf-8")
             tmp.replace(self.path)
+
+
+class KnownServers(PinFile):
+    """host:port -> pinned server fingerprint."""
+
+    def get(self, host: str, port: int) -> str | None:
+        return self.get_pin(f"{host}:{port}")
+
+    def set(self, host: str, port: int, fingerprint: str | None) -> None:
+        self.set_pin(f"{host}:{port}", fingerprint)
 
 
 # ============================================================================
@@ -160,9 +179,10 @@ class ChatBridge:
         # logging in again nor restarting the bridge reopens replays.
         self._seen_dir = data_dir / "seen"
         self._replay_guards: dict[str, ReplayGuard] = {}
+        self._contacts_dir = data_dir / "contacts"         # pinned contact keys
         self._reset_connection()
 
-    def _reset_connection(self) -> None:
+    def _reset_connection(self, keep_log: bool = False) -> None:
         self.client: ChatClient | None = None
         self.host = self.port = None
         self.fingerprint = None
@@ -174,7 +194,9 @@ class ChatBridge:
         self.security = {"handshake": False, "connected_at": None,
                          "frames_sent": 0, "frames_received": 0,
                          "last_sent": None, "last_received": None}
-        self.log: list[dict] = []
+        self._key_cache: dict[str, tuple] = {}  # contact -> (public key, fingerprint)
+        if not keep_log:
+            self.log: list[dict] = []
 
     # ---------------------------------------------------------------- events
     def subscribe(self) -> queue.Queue:
@@ -219,8 +241,9 @@ class ChatBridge:
         with self._stats_lock:
             sec = dict(self.security)
         sec.update(protocol=PROTOCOL_VERSION,
-                   key_exchange="RSA-2048 OAEP (SHA-256)",
-                   frame_cipher="AES-256-GCM, one key per direction",
+                   key_exchange="RSA-2048 OAEP (SHA-256), context as OAEP label",
+                   frame_cipher="AES-256-GCM, one key per direction (HKDF over the "
+                                "handshake transcript)",
                    replay_protection="8-byte frame counter in the AAD",
                    token_location="kept by the bridge, never sent to this page")
         return sec
@@ -270,7 +293,8 @@ class ChatBridge:
         self._emit("security", self.security_snapshot())
 
     # ---------------------------------------------------------------- connect
-    def connect(self, host: str | None = None, port: int | None = None) -> dict:
+    def connect(self, host: str | None = None, port: int | None = None,
+                expected_fingerprint: str | None = None, keep_log: bool = False) -> dict:
         host = (host or self.default_host).strip()
         try:
             port = int(port or self.default_port)
@@ -279,9 +303,10 @@ class ChatBridge:
         if not 0 < port < 65536:
             raise BridgeError("port must be 1-65535")
         with self._lock:
-            self.disconnect(emit=False)
+            self.disconnect(emit=False, keep_log=keep_log)
             pinned = self.known.get(host, port)
-            client = self._client_factory(host, port, expected_fingerprint=pinned)
+            client = self._client_factory(host, port,
+                                          expected_fingerprint=pinned or expected_fingerprint)
             try:
                 fp = client.connect()
             except ProtocolError as exc:
@@ -345,23 +370,42 @@ class ChatBridge:
         except (TypeError, ValueError):
             return None
 
-    def disconnect(self, emit: bool = True) -> None:
+    def disconnect(self, emit: bool = True, keep_log: bool = False) -> None:
         with self._lock:
             client = self.client
-            self._reset_connection()
+            self._reset_connection(keep_log)
             if client:
                 client.close()
         if emit and client:
             self._emit_state()
 
+    def _reconnect(self) -> bool:
+        """New connection (new handshake, new session keys) to the same server, which
+        must present the same key. True if it worked; else the bridge is disconnected."""
+        host, port, fp = self.host, self.port, self.fingerprint
+        try:
+            self.connect(host, port, expected_fingerprint=fp, keep_log=True)
+            return True
+        except BridgeError as exc:
+            with self._lock:
+                self._reset_connection(keep_log=True)
+            self._note(f"Could not reconnect: {exc}", "danger")
+            return False
+
     def _inbox_loop(self, client: ChatClient) -> None:
         while (msg := client.receive()) is not None:
             self._add_incoming(msg)
-        if self.client is client:              # dropped, not closed by us
+        if self.client is not client or client.closing:
+            return                              # we closed it ourselves (logout, ...)
+        if client.session_expired:
+            self._note("Your session expired, so the server closed the connection. "
+                       "Reconnecting with fresh session keys; log in again.", "warn")
+            self._reconnect()
+        else:
             with self._lock:
-                self._reset_connection()
+                self._reset_connection(keep_log=True)
             self._note("Connection to the server was lost.", "danger")
-            self._emit_state()
+        self._emit_state()
 
     # ---------------------------------------------------------------- account
     def _require_client(self) -> ChatClient:
@@ -393,11 +437,13 @@ class ChatBridge:
         if not isinstance(username, str) or not isinstance(password, str):
             raise BridgeError("username and password are required")
         with self._lock:
+            if self._require_client().username:
+                self.logout()                         # new connection for a new login
             client = self._require_client()
-            if client.username:
-                self._call(client.logout)
             self._call(client.login, username, password)
             self._load_signing_key(client.username, password)
+            if self._signing_key is not None:
+                self._call(client.set_public_key, self._signing_key)
             self._replay_guard(client.username)       # load the saved ids now
         self._note(f"Logged in as {client.username}. Session token received and kept "
                    f"by the bridge.", "ok")
@@ -415,22 +461,52 @@ class ChatBridge:
                 created = True
             status = {"enabled": True, "fingerprint": self.user_keys.fingerprint(username)}
             self._note(("Created" if created else "Unlocked")
-                       + f" your RSA signing key ({status['fingerprint']}). Messages you "
-                         f"send are signed with RSA-PSS.", "ok")
+                       + f" your RSA signing key ({status['fingerprint']}) and registered "
+                         f"its public key with the server. Messages you send are signed "
+                         f"with RSA-PSS.", "ok")
         except KeyManagerError as exc:
             status["reason"] = str(exc)
-            self._note(f"Message signing is off: {exc}", "warn")
+            self._note(f"Message signing is off, so the server will refuse your "
+                       f"messages: {exc}", "warn")
         self.signing_status = status
 
     def logout(self) -> dict:
         with self._lock:
             client = self._require_client()
             if client.username:
-                self._call(client.logout)
+                try:
+                    self._call(client.logout)
+                except BridgeError:
+                    pass                        # connection already gone: still log out
             self._signing_key = None
             self.signing_status = None
             self.contacts, self.conversations = [], {}
-        self._note("Logged out. The server revoked the session token.", "info")
+            self._note("Logged out. The server revoked the session token and closed the "
+                       "connection, so its AES session keys are gone.", "info")
+            if self._reconnect():
+                self._note("Opened a new connection with a fresh handshake and new "
+                           "session keys, ready for the next login.", "ok")
+        self._emit_state()
+        return self.state()
+
+    def change_password(self, old_password: str, new_password: str) -> dict:
+        if not isinstance(old_password, str) or not isinstance(new_password, str):
+            raise BridgeError("current and new password are required")
+        with self._lock:
+            client = self._require_client()
+            if not client.username:
+                raise BridgeError("log in first")
+            username = client.username
+            self._call(client.change_password, old_password, new_password)
+            self._note("Password changed on the server. Every older session token of "
+                       "yours stopped working; this session got a new one.", "ok")
+            try:
+                if self.user_keys.has_keys(username):
+                    self.user_keys.change_password(username, old_password, new_password)
+                    self._note("Your private signing key file was re-encrypted with the "
+                               "new password, so it keeps working.", "ok")
+            except KeyManagerError as exc:
+                self._note(f"Could not re-encrypt your signing key file: {exc}", "warn")
         self._emit_state()
         return self.state()
 
@@ -442,6 +518,14 @@ class ChatBridge:
         if name == self.username:
             raise BridgeError("that's you")
         self._ensure_contact(name)
+        if self.client and self.client.username:
+            try:
+                _, fp = self._contact_key(name, refresh=True)
+                self._note(f"{name}'s public key from the server: {fp}. Compare it with "
+                           f"{name} to be sure it is really theirs.", "info")
+            except (BridgeError, ServerError, ConnectionError, OSError, ProtocolError):
+                self._note(f"{name} has no public key on the server yet, so their "
+                           f"messages can't be checked.", "warn")
         self._emit_state()
         return self.state()
 
@@ -471,13 +555,35 @@ class ChatBridge:
         self._emit("message", msg)
         return msg
 
+    def _contact_key(self, name: str, refresh: bool = False) -> tuple:
+        """(public key, fingerprint) of a contact, from the server. Pins the first
+        fingerprint seen for that contact; raises BridgeError("key-changed") if the
+        server later gives a different one."""
+        client = self._require_client()
+        if refresh or name not in self._key_cache:
+            self._key_cache[name] = client.get_public_key(name)
+        key, fp = self._key_cache[name]
+        pins = PinFile(self._contacts_dir / f"{client.username}.json")
+        pinned = pins.get_pin(name)
+        if pinned is None:
+            pins.set_pin(name, fp)
+        elif pinned != fp:
+            raise BridgeError("key-changed")
+        return key, fp
+
     def verify(self, msg: dict) -> str:
-        """'verified', 'invalid', 'replayed', 'stale', 'unsigned' or 'no-key'."""
+        """'verified', 'invalid', 'replayed', 'stale', 'unsigned', 'no-key' or
+        'key-changed'."""
         if not msg.get("signature"):
             return "unsigned"
+        sender = msg.get("from")
         try:
-            sender_key = self.user_keys.load_public_key(msg["from"])
-        except KeyManagerError:
+            sender_key, _ = self._contact_key(sender)
+            if not verify_message(sender_key, msg):     # maybe a new key: ask again
+                sender_key, _ = self._contact_key(sender, refresh=True)
+        except BridgeError as exc:
+            return "key-changed" if str(exc) == "key-changed" else "no-key"
+        except (ServerError, ConnectionError, OSError, ProtocolError, TypeError):
             return "no-key"
         if not verify_message(sender_key, msg):
             return "invalid"
@@ -508,11 +614,8 @@ class ChatBridge:
         msg = {"id": raw.get("id"), "from": sender, "to": raw.get("to"),
                "body": raw["body"], "sent_at": raw.get("sent_at") or time.time(),
                "outgoing": False, "signature": status}
-        if status == "verified":
-            try:
-                msg["sender_fingerprint"] = self.user_keys.fingerprint(sender)
-            except KeyManagerError:
-                pass
+        if status == "verified" and sender in self._key_cache:
+            msg["sender_fingerprint"] = self._key_cache[sender][1]
         self._ensure_contact(sender)
         with self._stats_lock:
             self.conversations[sender].append(msg)
@@ -521,6 +624,10 @@ class ChatBridge:
         elif status == "replayed":
             self._note(f"Message from {sender} was already received once: this copy "
                        f"is a REPLAY.", "danger")
+        elif status == "key-changed":
+            self._note(f"The server now gives a DIFFERENT public key for {sender} than "
+                       f"the one you pinned. The message was not trusted. Check with "
+                       f"{sender} before trusting the new key.", "danger")
         elif status == "stale":
             self._note(f"Message from {sender} has a signature that is too old (or "
                        f"from the future): it may be a replay.", "danger")
@@ -647,6 +754,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         "/api/register": lambda b, d: b.register(d.get("username"), d.get("password")),
         "/api/login": lambda b, d: b.login(d.get("username"), d.get("password")),
         "/api/logout": lambda b, d: b.logout(),
+        "/api/change-password": lambda b, d: b.change_password(d.get("old_password"),
+                                                               d.get("new_password")),
         "/api/contacts": lambda b, d: b.add_contact(d.get("name")),
         "/api/send": lambda b, d: b.send(d.get("to"), d.get("body")),
     }

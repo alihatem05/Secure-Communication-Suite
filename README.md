@@ -44,9 +44,9 @@ How it covers the user stories:
 |------------|-------|
 | Encrypt my messages with a block cipher | Every frame after the handshake is sealed with AES-256-GCM (`net/protocol.py`) |
 | Share keys with public key crypto | The AES session key is wrapped with the server's RSA key using OAEP (`keys/key_exchange.py`) |
-| Verify message integrity with hashing | The GCM tag protects every frame. Messages are signed with RSA-PSS over SHA-256 |
+| Verify message integrity with hashing | The GCM tag protects every frame. Messages are signed with RSA-PSS over SHA-256, checked by the server and again by the recipient |
 | Manage my keys securely | `KeyManager` stores private keys encrypted with the owner's password (`keys/key_manager.py`) |
-| Authenticate myself | Password login with PBKDF2, lockout and session tokens (`authentication/`) |
+| Authenticate myself | Password login with PBKDF2, lockout, session tokens and password change (`authentication/`, `net/server.py`) |
 | Secure internet services | The chat server and client use all of the modules above together (`net/`, `storage/`, `ui/`) |
 
 ---
@@ -81,12 +81,13 @@ differently:
  │ (src/ui/      │  127.0.0.1 only │  (src/ui/bridge.py)│      e.g. :8001 Alice,
  │  static/)     │                 │  wraps ChatClient  │           :8002 Bob
  └───────────────┘                 └─────────┬──────────┘
-                                             │  secure-chat-v1 over TCP
+                                             │  secure-chat-v2 over TCP
                                              │  (RSA handshake, then AES-256-GCM frames)
                                              ▼
                           ┌──────────────────────────────────────┐
                           │  ChatServer  (src/net/server.py)     │
                           │   ├─ AuthService   → data/users.json │
+                          │   │   (password hashes, public keys) │
                           │   ├─ MessageStore  → data/messages.db│
                           │   │                  (bodies AES-GCM)│
                           │   └─ KeyManager    → data/keys/      │
@@ -97,6 +98,8 @@ differently:
 - **`keys/`** stores RSA key pairs on disk and exchanges AES session keys.
 - **`authentication/`** handles registration, login, password changes and tokens.
 - **`net/`** has the wire protocol, the handshake, the server and a command-line client.
+  The server also keeps each user's registered public key and hands it out to other
+  users, and it checks every message signature before storing the message.
 - **`storage/`** keeps messages in SQLite, with each message body encrypted.
 - **`ui/`** is a small local web app. A browser can't run our TCP protocol, so a
   Python bridge does all the crypto and the page only shows the results.
@@ -114,23 +117,49 @@ client                                              server
   │  compares it with the pinned value, if it has one   │
   │                                                     │
   │ ── KEY_EXCHANGE {offer} ──────────────────────────► │  offer = AES-256 session key
-  │                                                     │  wrapped with RSA-OAEP, with context
-  │                                                     │  "secure-chat-v1|fp|nonce_c|nonce_s"
-  │ ◄═══════════ KEY_EXCHANGE {status: ok} ════════════ │  first encrypted frame (key confirmation)
+  │                                                     │  wrapped with RSA-OAEP; the context
+  │                                                     │  "secure-chat-v2|fp|nonce_c|nonce_s"
+  │                                                     │  is the OAEP label
+  │                                                     │
+  │   both sides: transcript = SHA-256(version, nonces, │
+  │   fingerprint, wrapped key, context); frame keys =  │
+  │   HKDF-SHA256(session key, salt = transcript)       │
+  │                                                     │
+  │ ◄═══ KEY_EXCHANGE {status: ok, transcript} ═══════ │  first encrypted frame (key confirmation)
   │                                                     │
   │ ═══ AUTH register / login (encrypted) ════════════► │  password checked by AuthService
   │ ◄══════════════════════ AUTH {status: ok, token} ══ │
+  │ ═══ AUTH set_public_key {public_key} ═════════════► │  your key for message signatures
   │                                                     │
-  │ ═══ MSG {token, to, body, signature,             ═► │  stored encrypted, then pushed
-  │          msg_id, signed_at}                         │  to the recipient if they're online
+  │ ═══ KEY {token, username} ════════════════════════► │  ask for a contact's public key
+  │ ◄══════════════ KEY {username, public_key, fp} ═══ │
+  │                                                     │
+  │ ═══ MSG {token, to, body, signature,             ═► │  signature verified, stored encrypted,
+  │          msg_id, signed_at}                         │  then pushed to the recipient
   │ ◄═ MSG {from, to, body, signature, msg_id, ...} ═══ │
   │                                                     │
   │ ═══ PING (every 20 s, no reply) ══════════════════► │  keeps the session open
+  │                                                     │
+  │ ═══ AUTH logout ══════════════════════════════════► │
+  │ ◄═══════════════════════ AUTH {status: ok} ════════ │  then the server closes the
+  │                                                     │  connection: session keys are gone
 ```
 
 `──►` is plaintext and `══►` is encrypted with AES-256-GCM.
-The two nonces make every handshake unique, so a key offer recorded from an old
-connection can't be replayed in a new one.
+
+**Why an old key offer can't be replayed.** The two nonces make every handshake
+unique, and the handshake is bound to them cryptographically, not just by a label
+sent next to the key:
+- The context string (with both nonces and the server fingerprint) is the **RSA-OAEP
+  label** of the wrapped key. An attacker who replays an old wrapped key and writes
+  the new connection's context next to it gets nothing: the label doesn't match, so
+  the server can't unwrap it and the handshake fails.
+- The two frame keys are derived with **HKDF-SHA256** from the session key, using the
+  **transcript hash** as the salt. So even the same session key would give different
+  frame keys on another connection, and recorded frames (a login, a message) can't
+  be replayed into a new connection.
+- The server's first encrypted frame repeats the transcript hash. The client checks
+  it, so both sides know they saw exactly the same handshake.
 
 ---
 
@@ -140,22 +169,47 @@ connection can't be replayed in a new one.
 - Every frame after the handshake is encrypted and authenticated with AES-256-GCM,
   using a fresh random 12-byte nonce and a 16-byte tag.
 - Each direction (client→server and server→client) gets its own key, derived from
-  the session key with HMAC-SHA256.
+  the session key and the handshake transcript with HKDF-SHA256 (see
+  [Handshake](#handshake)).
 - A tampered frame fails the GCM tag check and closes the connection.
 
 ### Public key crypto: RSA-2048
 - **OAEP (SHA-256)** wraps the AES session key during the handshake, so only the
-  server's private key can unwrap it.
+  server's private key can unwrap it. The handshake context is the OAEP label.
 - **PSS (SHA-256)** signs chat messages. The signature covers the sender, the
   recipient, the body, a random message ID and the time it was signed (see
   [Replay protection for signed messages](#replay-protection-for-signed-messages)).
-  The receiver checks it with the sender's public key, and the UI shows a
-  **Verified signature** badge.
+- **Signatures are required and checked twice.** After login, the web UI and the
+  command-line client register the user's public key with the server
+  (`AUTH set_public_key`, RSA, at least 2048 bits). The server then:
+  - refuses an unsigned message (unless it was started with
+    `require_signatures=False`),
+  - verifies the signature with the sender's **registered** public key and refuses a
+    bad one ("invalid message signature"),
+  - refuses a `signed_at` more than 5 minutes from its own clock,
+  - refuses a `msg_id` this sender has already used.
+
+  The recipient checks the signature again with the sender's key, and the UI shows a
+  **Verified signature** badge. So a message changed by the server, or by anyone with
+  the database, still shows up as invalid.
+
+### Public keys: fetched from the server and pinned
+- A client asks the server for a contact's public key with a `KEY` request. The
+  client computes the fingerprint itself instead of trusting the server's value.
+- The web UI pins the first fingerprint it sees for each contact in
+  `data/contacts/<username>.json` (trust on first use, like the server key). If the
+  server later hands out a different key for that contact, their messages get a red
+  **Sender's key changed!** badge and a warning in the log.
+- Adding a contact shows their fingerprint in the event log, so you can compare it
+  with them.
+- This is **server-vouched keys plus pinning, not a full PKI**: see
+  [Known limitations](#known-limitations).
 
 ### Hashing: SHA-256 and HMAC
 - SHA-256 is used for signatures and for key **fingerprints** (the short
   `ab12:cd34:…` codes that users compare).
-- HMAC-SHA256 derives the per-direction keys and signs session tokens.
+- HKDF-SHA256 derives the per-direction keys, and SHA-256 hashes the handshake
+  transcript. HMAC-SHA256 signs session tokens.
 - Every HMAC check uses a constant-time comparison.
 
 ### Usernames
@@ -185,6 +239,28 @@ connection can't be replayed in a new one.
   version, which invalidates every old token at once.
 - The server checks the token on every message, and the sender is always the user
   who logged in on that connection.
+- **Expired sessions get nothing more.** The token of a logged-in connection is checked
+  again on every frame it sends (PINGs included), and before every message is pushed
+  to it. Once it has expired, been revoked or been replaced by a password change, the
+  server sends `ERROR {reason: "session_expired"}` and closes the connection. Messages
+  for that user stay stored and arrive at their next login. The web UI then
+  reconnects and asks you to log in again.
+- **Logout ends the connection.** The server revokes the token and closes the TCP
+  connection, so that connection's AES session keys are thrown away. The web UI then
+  opens a new connection with a fresh handshake for the next login. A second login on
+  the same connection is refused ("log out first").
+
+### Changing the password
+- In the web UI, click **Change password** (top right) and enter the current and the
+  new password. The command goes to the server as `AUTH change_password` inside the
+  encrypted channel.
+- The server checks the current password (failures count toward the lockout) and the
+  password policy, stores the new hash and raises the session version. Every older
+  token of that user stops working, and the current session gets a new token.
+- The private signing key is kept by the client, encrypted with the password. So the
+  bridge then re-encrypts the key file with the new password
+  (`KeyManager.change_password`). The key itself stays the same, so contacts don't
+  see a key change.
 
 ### Encryption at rest
 - Message bodies are stored in SQLite encrypted with AES-256-GCM under a separate
@@ -206,7 +282,8 @@ connection can't be replayed in a new one.
 The frame counters only protect one connection. A signed message is stored and
 delivered again later (for example to an offline user), so it needs its own
 protection, or someone with database access could re-insert an old signed message.
-This is in `net/client.py`:
+This is in `net/client.py` (and the server adds its own checks, see
+[Public key crypto](#public-key-crypto-rsa-2048)):
 - `sign_message()` adds a random 128-bit **`msg_id`** and a **`signed_at`** timestamp,
   and both are covered by the signature. Changing either one breaks the signature.
 - `ReplayGuard` checks every message whose signature is valid:
@@ -215,8 +292,8 @@ This is in `net/client.py`:
   - **Replayed:** a `msg_id` that was already accepted is refused.
   - It remembers at most **10,000** IDs per user, and forgets IDs older than 7 days,
     because those are refused by their timestamp anyway.
-- **It survives restarts.** The web UI keeps one guard per user and saves its seen IDs
-  to `data/seen/<username>.json` after each accepted message. It writes a temp file
+- **It survives restarts.** The web UI and the command-line client keep one guard per
+  user and save its seen IDs to `data/seen/<username>.json` after each accepted message. It writes a temp file
   first and then swaps it in, so a crash can't leave a half-written file. If the file
   is corrupted, the guard starts empty and the UI shows a warning.
 - The UI shows a red **replayed**, **stale** or **invalid** badge. A copy addressed to
@@ -296,13 +373,23 @@ Run every command from the repository root.
 On the first start, the server creates its RSA key in `data/keys/server.pem`, encrypted
 with the password you type. Use the same password on later starts.
 
-The command-line client (`python app.py client`, options `--host`, `--port` and
-`--fingerprint` for pinning) asks for a username and a password, then reads lines
-like `bob: hello`. It handles errors without a crash:
+The command-line client (`python app.py client`, options `--host`, `--port`,
+`--fingerprint` for pinning and `--data-dir`) asks for a username and a password,
+then reads lines like `bob: hello`.
+- **It signs every message**, like the web UI. After login it unlocks (or creates on
+  first use) your RSA key in `data/keys/users/`, using your password, registers the
+  public key with the server and prints its fingerprint.
+- **It checks what it receives.** Each incoming message is checked with the sender's
+  public key from the server and a replay guard (`data/seen/<username>.json`), and
+  printed with its result, for example `[bob] hi   (signature verified)` or
+  `(REPLAYED MESSAGE)`.
+
+It handles errors without a crash:
 - If the server is down, or the pinned fingerprint doesn't match, it prints
   `could not connect to ...` and exits with code 1.
 - A wrong password, a locked account or a weak password at registration prints
-  `error: ...` and exits with code 1.
+  `error: ...` and exits with code 1. So does a key file that was encrypted with a
+  different password.
 - A line without `recipient: message` prints the expected format and keeps going.
   An error for one message, such as an unknown recipient, is printed and the client
   keeps going.
@@ -332,7 +419,13 @@ python app.py ui --port 8002      # terminal 3: Bob
    fingerprint, the AES-GCM session and the frame counters. For the last frame it also
    shows the JSON size next to the ciphertext size (+36 bytes: 8 for the counter, 12
    for the nonce and 16 for the tag), and the first bytes of the ciphertext.
-5. **Key-change detection.** Stop the server and move `data/keys/server.pem` and
+5. **Change the password.** Click **Change password**, enter the current and a new
+   password, and watch the log: the server gives this session a new token, and the
+   private key file is re-encrypted. Log out and log in with the new password: the
+   signing key fingerprint is the same.
+6. **Log out.** The log shows that the connection was closed and a new one opened
+   with a fresh handshake. The frame counters in the security panel start again.
+7. **Key-change detection.** Stop the server and move `data/keys/server.pem` and
    `data/keys/server.pub.pem` somewhere else. Start the server again (it creates a new
    key) and click **Connect**. The page refuses the new key.
 
@@ -344,25 +437,29 @@ python app.py ui --port 8002      # terminal 3: Bob
 python -m pytest -q
 ```
 
-Expected result: **228 passed** (about 30 seconds).
+Expected result: **261 passed** (about 45 seconds).
 
 | Test file | Tests | Covers |
 |-----------|------:|--------|
 | `tests/test_app.py` | 12 | The `app.py` launcher: each mode, its options, help and bad arguments |
 | `tests/test_authentication.py` | 58 | Hashing, password policy, username rules, lockout, tokens, password change, user store |
-| `tests/test_cli_client.py` | 11 | Command-line client: register, login, chat, error messages, quitting, unreachable server, wrong fingerprint |
+| `tests/test_cli_client.py` | 14 | Command-line client: register, login, chat, error messages, quitting, unreachable server, wrong fingerprint, signing and checking signatures |
 | `tests/test_crypto.py` | 14 | AES-GCM, RSA OAEP and PSS, SHA-256 and HMAC |
-| `tests/test_key_exchange.py` | 13 | Session key offers, signatures, context binding and tampering |
+| `tests/test_key_exchange.py` | 14 | Session key offers, signatures, context binding (OAEP label) and tampering |
 | `tests/test_key_manager.py` | 12 | Encrypted key storage, wrong passwords, unsafe usernames |
 | `tests/test_lockout_network.py` | 5 | Lockout over real connections: 5 failures, lock on every connection, reset, parallel attempts |
 | `tests/test_message_store.py` | 9 | Encryption at rest, moved or tampered rows, signature fields, upgrading an old database |
 | `tests/test_protocol.py` | 21 | Framing, size limits, counters, replay and reorder |
-| `tests/test_secure_channel.py` | 11 | Handshake, pinning, forged and replayed offers |
+| `tests/test_secure_channel.py` | 15 | Handshake, pinning, forged and replayed offers (also with a rewritten context), transcript-bound keys and confirmation |
 | `tests/test_server_integration.py` | 11 | Full server and client: register, login, chat, offline delivery, signed messages and their replay |
 | `tests/test_server_robustness.py` | 11 | Storage errors, unreadable rows, stuck recipients, send-once delivery, timeouts, PING |
+| `tests/test_server_security.py` | 18 | Server-side signature checks, public key registration and lookup, password change over the network, expired sessions, logout closing the connection |
 | `tests/test_signatures.py` | 18 | Message IDs and timestamps, replayed, stale and future messages, the seen-ID limit, saving and loading the seen file |
-| `tests/test_ui_bridge.py` | 22 | Web bridge: pinning, CSRF and Host checks, chat flow, replay badges, seen file after restart |
-| **Total** | **228** | |
+| `tests/test_ui_bridge.py` | 29 | Web bridge: pinning, CSRF and Host checks, chat flow, replay badges, seen file after restart, contact keys from the server, key change, password change, logout, session expiry |
+| **Total** | **261** | |
+
+`tests/conftest.py` gives each test user one RSA signing key for the whole run,
+because the server only accepts signed messages.
 
 The tests use a low PBKDF2 iteration count and temporary folders, so they're fast
 and never touch your real `data/` folder.
@@ -400,11 +497,11 @@ Secure-Communication-Suite/
 │       ├── bridge.py          Local web bridge (HTTP + SSE)
 │       ├── README.md          UI details
 │       └── static/            index.html, app.js, style.css
-├── tests/                     228 tests in 14 files (see above)
+├── tests/                     261 tests in 15 files (see above)
 ├── CSE461 Project Specification.pdf
 └── data/                      Created at runtime, not committed:
                                users.json, messages.db, storage.key,
-                               keys/, known_servers.json, seen/
+                               keys/, known_servers.json, seen/, contacts/
 ```
 
 ---
@@ -421,13 +518,18 @@ Secure-Communication-Suite/
 - **History lasts for the session.** The UI keeps chat history in the bridge's memory,
   so it's cleared on logout or restart. Messages sent while you were offline are
   still delivered at your next login.
-- **Public keys come from a shared folder.** For the demo, both users run from the
-  same repository, so signatures are checked against public keys in `data/keys/users/`.
-  On separate machines you would exchange public keys and compare fingerprints out
-  of band.
-- **Signed messages from the web UI only.** The command-line client sends unsigned
-  messages and doesn't check signatures on what it receives. It's still encrypted
-  on the wire and at rest. Use the web UI to see signatures and replay checks.
+- **Server-vouched public keys, not a full PKI.** Contacts' public keys come from the
+  chat server. The web UI pins the first key it sees for each contact and warns if it
+  changes, but nothing proves that first key is genuine. A server that lied from the
+  very start could hand out its own key. To be sure, compare a contact's fingerprint
+  with them in person. A real system would use certificates or key transparency.
+- **The command-line client doesn't pin contact keys.** It checks every signature
+  with the key the server gives it now. Only the web UI remembers keys and shows
+  **Sender's key changed!**.
+- **A user can replace their key.** Logging in with a new key file (for example on
+  another computer) registers the new public key. Contacts using the web UI see a key
+  change warning. A message still waiting for delivery that was signed with the old
+  key is then flagged too.
 - **The replay list has limits.** Each user remembers at most 10,000 message IDs from
   the last 7 days. A signed message older than 7 days is refused by its timestamp
   anyway. If `data/seen/<user>.json` is deleted or corrupted, replays of messages

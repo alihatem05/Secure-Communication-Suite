@@ -4,21 +4,25 @@
     print(client.connect())                 # server fingerprint: check it once, then pin it
     client.register("alice", "purple tiger river 42")
     client.login("alice", "purple tiger river 42")
-    client.send_message("bob", "hi bob")
+    client.set_public_key(my_rsa_key)       # signing key; the server requires signatures
+    client.send_message("bob", "hi bob")    # signed with my_rsa_key
     msg = client.receive(timeout=5)         # {"from": ..., "to": ..., "body": ..., ...}
  
 A background thread reads every frame: chat messages pushed by the server go to an
 inbox (receive()), everything else is the answer to our last request.
  
-Optional per-user signatures: pass signing_key=<your RSA private key> to
-send_message(); the recipient checks it with verify_message() and the sender's
-public key. The signature covers sender, recipient, body, a random message id and
-the time it was signed, so the server (or anyone with the storage key) can't change
-the text or claim another sender without it showing. To stop an old signed message
-being re-sent, the recipient also runs it through a ReplayGuard, which refuses an
-id it has already seen and a timestamp outside the allowed window.
+Per-user signatures: set_public_key(<your RSA private key>) registers the public half
+with the server and makes send_message() sign every message. The server verifies the
+signature before it stores the message, and the recipient checks it again with
+verify_message() and the sender's public key from get_public_key(). The signature
+covers sender, recipient, body, a random message id and the time it was signed, so
+the server (or anyone with the storage key) can't change the text or claim another
+sender without it showing. To stop an old signed message being re-sent, the
+recipient also runs it through a ReplayGuard, which refuses an id it has already
+seen and a timestamp outside the allowed window.
 
 Run it:   python -m net.client --port 5000 [--fingerprint ab12:...]   (from src/)
+          or:  python app.py client                                   (from the repo root)
 """
 import argparse
 import base64
@@ -39,9 +43,13 @@ from pathlib import Path
 from Crypto.PublicKey import RSA
  
 from crypto import public_key
- 
-from .protocol import AUTH, ERROR, MSG, PING, ProtocolError
+from keys.key_exchange import fingerprint as key_fingerprint
+from keys.key_manager import KeyManager, KeyManagerError
+
+from .protocol import AUTH, ERROR, KEY, MSG, PING, ProtocolError
 from .secure_channel import client_handshake
+
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 log = logging.getLogger("net.client")
  
@@ -209,8 +217,12 @@ class ChatClient:
         self.channel = None
         self.username = None
         self.token = None
+        self.signing_key: RSA.RsaKey | None = None    # set by set_public_key()
+        self.session_expired = False                  # the server ended our session
+        self.closing = False                          # we are ending the connection
         self._inbox: queue.Queue = queue.Queue()      # chat messages pushed to us
         self._replies: queue.Queue = queue.Queue()    # answers to our requests
+        self._request_lock = threading.Lock()         # one request at a time
         self._closed = threading.Event()
  
     def connect(self) -> str:
@@ -227,6 +239,8 @@ class ChatClient:
                 msg = self.channel.recv()
                 if msg["type"] == MSG and "status" not in msg:
                     self._inbox.put(msg)
+                elif msg["type"] == ERROR and msg.get("reason") == "session_expired":
+                    self.session_expired = True       # the server closes next
                 else:
                     self._replies.put(msg)
         except (ProtocolError, OSError):
@@ -234,13 +248,17 @@ class ChatClient:
             self._inbox.put(None)
  
     def _request(self, msg_type: str, **fields) -> dict:
-        self.channel.send(msg_type, **fields)
-        try:
-            reply = self._replies.get(timeout=self.timeout)
-        except queue.Empty:
-            raise ServerError("no reply from server") from None
+        # one request at a time, so each reply is matched to the right request even
+        # when several threads use the client (e.g. a key lookup while sending)
+        with self._request_lock:
+            self.channel.send(msg_type, **fields)
+            try:
+                reply = self._replies.get(timeout=self.timeout)
+            except queue.Empty:
+                raise ServerError("no reply from server") from None
         if reply is None:
-            raise ConnectionError("connection closed")
+            raise ConnectionError("session expired, log in again" if self.session_expired
+                                  else "connection closed")
         if reply["type"] == ERROR:
             raise ServerError(reply.get("error", "unknown error"))
         return reply
@@ -254,14 +272,49 @@ class ChatClient:
         self.username, self.token = reply["username"], reply["token"]
  
     def logout(self) -> None:
-        self._request(AUTH, action="logout")
-        self.username = self.token = None
+        """Log out. The server then closes the connection, which throws away this
+        connection's session keys; connect() again (new handshake) to log in again."""
+        self.closing = True
+        try:
+            self._request(AUTH, action="logout")
+        finally:
+            self.username = self.token = self.signing_key = None
+            self.close()
+
+    def set_public_key(self, signing_key: RSA.RsaKey) -> str:
+        """Register signing_key's public half with the server and sign every message
+        from now on. Returns the key's fingerprint."""
+        reply = self._request(AUTH, action="set_public_key",
+                              public_key=public_key.export_public(signing_key).decode("ascii"))
+        self.signing_key = signing_key
+        return reply["fingerprint"]
+
+    def get_public_key(self, username: str) -> tuple[RSA.RsaKey, str]:
+        """A user's public key as registered on the server, and its fingerprint.
+        The fingerprint is computed here, not taken from the server's reply."""
+        reply = self._request(KEY, token=self.token, username=username)
+        try:
+            key = public_key.import_public(reply["public_key"].encode("ascii"))
+        except (KeyError, AttributeError, ValueError, IndexError, TypeError):
+            raise ServerError("server sent an invalid public key") from None
+        if key.has_private():
+            raise ServerError("server sent an invalid public key")
+        return key, key_fingerprint(key)
+
+    def change_password(self, old_password: str, new_password: str) -> None:
+        """Change the password on the server. Older tokens stop working; this
+        connection gets a new one. (Re-encrypt your private key file too.)"""
+        reply = self._request(AUTH, action="change_password",
+                              old_password=old_password, new_password=new_password)
+        self.token = reply["token"]
  
     def send_message(self, to: str, body: str, signing_key: RSA.RsaKey | None = None) -> int:
-        """Send a chat message. Returns the id the server stored it under."""
+        """Send a chat message, signed with signing_key or else the key given to
+        set_public_key(). Returns the id the server stored it under."""
         fields = {"token": self.token, "to": to, "body": body}
-        if signing_key is not None:
-            fields.update(sign_message(signing_key, self.username, to, body))
+        key = signing_key if signing_key is not None else self.signing_key
+        if key is not None:
+            fields.update(sign_message(key, self.username, to, body))
         return self._request(MSG, **fields)["id"]
  
     def ping(self) -> None:
@@ -286,6 +339,7 @@ class ChatClient:
             return None
  
     def close(self) -> None:
+        self.closing = True
         self._closed.set()                            # stops the keep-alive thread
         if self.channel:
             self.channel.close()
@@ -295,12 +349,37 @@ class ChatClient:
 # Command line
 # ============================================================================
  
+def load_signing_key(keys: KeyManager, username: str, password: str) -> RSA.RsaKey:
+    """The user's RSA key from data/keys/users/, made on first use. The private key
+    file is encrypted with the login password."""
+    if keys.has_keys(username):
+        return keys.load_private_key(username, password)
+    return keys.create_keys(username, password)
+
+
+def check_incoming(client: ChatClient, guard: ReplayGuard, msg: dict) -> str:
+    """'verified', 'invalid', 'replayed', 'stale', 'unsigned' or 'no-key', using the
+    sender's public key from the server."""
+    if not msg.get("signature"):
+        return "unsigned"
+    try:
+        sender_key, _ = client.get_public_key(msg["from"])
+    except (ServerError, ConnectionError, OSError):
+        return "no-key"
+    if msg.get("to") != client.username or not verify_message(sender_key, msg):
+        return "invalid"
+    return guard.check(msg) or "verified"
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Secure chat client")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5000)
     parser.add_argument("--fingerprint", help="expected server fingerprint (pinning)")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR),
+                        help="where your signing key and seen-message list are kept")
     args = parser.parse_args(argv)
+    data_dir = Path(args.data_dir)
 
     client = ChatClient(args.host, args.port, args.fingerprint)
     try:
@@ -316,18 +395,31 @@ def main(argv: list[str] | None = None) -> None:
         if input("Register a new account? [y/N] ").strip().lower() == "y":
             client.register(username, password)
         client.login(username, password)
-    except (ServerError, ConnectionError) as exc:       # e.g. wrong password, locked
+        # the password is now known to be right, so it can unlock (or create) the key
+        key = load_signing_key(KeyManager(data_dir / "keys" / "users"),
+                               client.username, password)
+        key_fp = client.set_public_key(key)
+    except (ServerError, ConnectionError, KeyManagerError) as exc:   # e.g. wrong password
         print(f"error: {exc}")
         client.close()
         raise SystemExit(1) from None
     except (EOFError, KeyboardInterrupt):               # input ended: just quit
         client.close()
         return
-    print("Logged in. Type  recipient: message   (empty line to quit)")
+    guard = ReplayGuard(path=data_dir / "seen" / f"{client.username}.json")
+    print(f"Logged in. Your signing key: {key_fp}")
+    print("Type  recipient: message   (empty line to quit)")
+
+    marks = {"verified": "signature verified", "invalid": "INVALID SIGNATURE",
+             "replayed": "REPLAYED MESSAGE", "stale": "SIGNATURE TOO OLD",
+             "unsigned": "unsigned", "no-key": "sender key unknown"}
 
     def show_incoming():
         while (msg := client.receive()) is not None:
-            print(f"\n[{msg['from']}] {msg['body']}")
+            status = check_incoming(client, guard, msg)
+            print(f"\n[{msg['from']}] {msg['body']}   ({marks[status]})")
+        if client.session_expired:
+            print("\nyour session expired, log in again")
 
     threading.Thread(target=show_incoming, daemon=True).start()
     try:
@@ -340,8 +432,8 @@ def main(argv: list[str] | None = None) -> None:
                 client.send_message(to.strip(), body.strip())
             except ServerError as exc:
                 print(f"error: {exc}")
-            except ConnectionError:
-                print("connection closed by the server")
+            except ConnectionError as exc:
+                print(f"connection closed by the server ({exc})")
                 break
     except (EOFError, KeyboardInterrupt):
         pass

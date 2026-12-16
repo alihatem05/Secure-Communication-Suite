@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from authentication import AuthService, JsonUserStore, password_utils  # noqa: E402
 from crypto import public_key  # noqa: E402
+from keys.key_manager import KeyManagerError  # noqa: E402
 from net.client import sign_message  # noqa: E402
 from net.server import ChatServer  # noqa: E402
 from storage.message_store import MessageStore  # noqa: E402
@@ -397,3 +398,128 @@ def test_event_stream_sends_state_then_live_events(http_bridge):
             break
     assert {"log", "state"} <= seen
     conn.close()
+
+
+# ============================================================================
+# Review fixes: keys from the server, password change, logout, session expiry
+# ============================================================================
+
+NEW_PW = "silver kite ocean 58 new"
+
+
+def test_contact_keys_come_from_the_server_and_are_pinned(data_dir, chat_server):
+    alice = logged_in(data_dir, chat_server, "alice", ALICE_PW)
+    bob = logged_in(data_dir, chat_server, "bob", BOB_PW)
+    # without the shared public-key file the signature still verifies: the key
+    # comes from the server, not from data/keys/users/
+    (data_dir / "keys" / "users" / "alice.pub.pem").unlink()
+    events = bob.subscribe()
+    bob.add_contact("alice")
+    fp = alice.signing_status["fingerprint"]
+    assert any(fp in n["text"] and "from the server" in n["text"] for n in bob.state()["log"])
+    alice.send("bob", "keys from the server")
+    msg = wait_event(events, "message")
+    assert msg["signature"] == "verified" and msg["sender_fingerprint"] == fp
+    pins = json.loads((data_dir / "contacts" / "bob.json").read_text())
+    assert pins == {"alice": fp}
+    alice.disconnect(), bob.disconnect()
+
+
+def test_changed_contact_key_is_flagged(data_dir, chat_server):
+    server, _, _ = chat_server
+    alice = logged_in(data_dir, chat_server, "alice", ALICE_PW)
+    bob = logged_in(data_dir, chat_server, "bob", BOB_PW)
+    bob.add_contact("alice")                              # pins alice's first key
+    new_key = public_key.generate_keypair()               # the server now hands out another
+    user = server.auth.store.get("alice")
+    server.auth.set_public_key(user.user_id, public_key.export_public(new_key).decode())
+    raw = {"id": 9, "from": "alice", "to": "bob", "body": "new key, trust me",
+           **sign_message(new_key, "alice", "bob", "new key, trust me")}
+    bob._add_incoming(raw)
+    assert bob.state()["conversations"]["alice"][-1]["signature"] == "key-changed"
+    assert any("DIFFERENT public key" in n["text"] for n in bob.state()["log"])
+    alice.disconnect(), bob.disconnect()
+
+
+def test_change_password_keeps_the_signing_key(data_dir, chat_server):
+    alice = logged_in(data_dir, chat_server, "alice", ALICE_PW)
+    fp = alice.signing_status["fingerprint"]
+    alice.change_password(ALICE_PW, NEW_PW)
+    log = " ".join(n["text"] for n in alice.state()["log"])
+    assert "Password changed" in log and "re-encrypted" in log
+    alice.user_keys.load_private_key("alice", NEW_PW)     # the key file uses the new one
+    with pytest.raises(KeyManagerError):
+        alice.user_keys.load_private_key("alice", ALICE_PW)
+    alice.disconnect()
+
+    again = make_bridge(data_dir, chat_server)
+    again.connect()
+    with pytest.raises(BridgeError, match="invalid username or password"):
+        again.login("alice", ALICE_PW)
+    state = again.login("alice", NEW_PW)
+    assert state["user"]["signing"] == {"enabled": True, "fingerprint": fp}
+    again.disconnect()
+
+
+def test_change_password_errors(data_dir, chat_server):
+    alice = logged_in(data_dir, chat_server, "alice", ALICE_PW)
+    with pytest.raises(BridgeError, match="invalid username or password"):
+        alice.change_password("not my password at all", NEW_PW)
+    with pytest.raises(BridgeError, match="at least 15"):
+        alice.change_password(ALICE_PW, "short")
+    alice.logout()
+    with pytest.raises(BridgeError, match="log in first"):
+        alice.change_password(ALICE_PW, NEW_PW)
+    alice.disconnect()
+
+
+def test_logout_starts_a_new_connection_with_fresh_keys(data_dir, chat_server):
+    alice = logged_in(data_dir, chat_server, "alice", ALICE_PW)
+    logged_in(data_dir, chat_server, "bob", BOB_PW).disconnect()
+    old_client = alice.client
+    old_transcript = old_client.channel.transcript
+    state = alice.logout()
+    assert old_client.channel.sock.fileno() == -1           # old connection closed
+    assert alice.client is not old_client
+    assert alice.client.channel.transcript != old_transcript
+    assert state["connected"] and state["user"] is None
+    assert not any("lost" in n["text"] for n in state["log"])
+    alice.login("alice", ALICE_PW)
+    alice.send("bob", "after logging in again")
+    alice.disconnect()
+
+
+def test_expired_session_reconnects_and_asks_to_log_in(tmp_path, server_key, data_dir):
+    class Clock:
+        now = time.time()
+
+        def __call__(self):
+            return self.now
+    clock = Clock()
+    auth = AuthService(token_secret=b"s" * 32, store=JsonUserStore(tmp_path / "u.json"),
+                       clock=clock)
+    server = ChatServer(server_key, auth, MessageStore(b"k" * 32, ":memory:"))
+    host, port = server.start()
+    env = (server, host, port)
+    bob = logged_in(data_dir, env, "bob", BOB_PW)
+    events = bob.subscribe()
+    clock.now += 3601                                       # bob's token expires
+    alice = logged_in(data_dir, env, "alice", ALICE_PW)
+    alice.send("bob", "are you there?")
+    state = wait_event(events, "state", where=lambda d: d["connected"] and d["user"] is None)
+    assert any("session expired" in n["text"] for n in state["log"])
+    assert server.store.pending_for("bob")[0]["body"] == "are you there?"
+    alice.disconnect(), bob.disconnect()
+    server.stop()
+
+
+def test_change_password_over_http(http_bridge):
+    request(http_bridge, "POST", "/api/connect")
+    request(http_bridge, "POST", "/api/register", {"username": "alice", "password": ALICE_PW})
+    request(http_bridge, "POST", "/api/login", {"username": "alice", "password": ALICE_PW})
+    res, raw = request(http_bridge, "POST", "/api/change-password",
+                       {"old_password": "wrong wrong wrong wrong", "new_password": NEW_PW})
+    assert res.status == 400 and b"invalid username or password" in raw
+    res, raw = request(http_bridge, "POST", "/api/change-password",
+                       {"old_password": ALICE_PW, "new_password": NEW_PW})
+    assert res.status == 200 and json.loads(raw)["user"]["username"] == "alice"

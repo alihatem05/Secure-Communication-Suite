@@ -34,7 +34,7 @@ def server_key():
 
 
 @pytest.fixture
-def make_server(tmp_path, server_key):
+def make_server(tmp_path, server_key, keys):
     servers, clients = [], []
 
     def start(**timeouts):
@@ -52,6 +52,7 @@ def make_server(tmp_path, server_key):
                 if register:
                     c.register(name, PW[name])
                 c.login(name, PW[name])
+                c.set_public_key(keys(name))
             return c
         return server, client
 
@@ -144,7 +145,7 @@ def test_stuck_recipient_does_not_block_others(make_server):
     client("bob")
     carol = client("carol")
     stuck = StuckChannel(delay=2.0)
-    server._online["bob"] = stuck                         # bob stops reading
+    server._online["bob"]["channel"] = stuck              # bob stops reading
 
     threading.Thread(target=alice.send_message, args=("bob", "to the stuck one"),
                      daemon=True).start()
@@ -216,7 +217,7 @@ def test_active_client_is_not_disconnected(make_server):
 # 4. PING keeps a session open
 # ============================================================================
 
-def test_ping_keeps_session_alive(make_server):
+def test_ping_keeps_session_alive(make_server, keys):
     server, client = make_server(auth_timeout=0.6, idle_timeout=0.6)
     client("bob").close()
     alice = client()
@@ -224,6 +225,7 @@ def test_ping_keeps_session_alive(make_server):
     time.sleep(1.2)                                        # twice the timeout
     alice.register("alice", PW["alice"])                   # still connected before login
     alice.login("alice", PW["alice"])
+    alice.set_public_key(keys("alice"))
     time.sleep(1.2)
     assert alice.send_message("bob", "still here")         # and after login
     assert "alice" in server._online

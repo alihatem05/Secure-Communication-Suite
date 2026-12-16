@@ -18,6 +18,7 @@
     <div class="pills">
       <span id="pill-conn" class="pill off">Not connected</span>
       <span id="pill-user" class="pill hidden"></span>
+      <button id="btn-password" class="ghost hidden" type="button">Change password</button>
       <button id="btn-logout" class="ghost hidden" type="button">Log out</button>
       <button id="btn-disconnect" class="ghost hidden" type="button">Disconnect</button>
     </div>
@@ -66,6 +67,23 @@
             <p id="ok-auth" class="success hidden" role="status"></p>
           </form>
         </div>
+      </section>
+
+      <!-- Change password -->
+      <section id="screen-password" class="screen card narrow hidden">
+        <h1>Change password</h1>
+        <p class="muted">The server checks your current password and the policy. Every older session token stops working, and your private signing key file is re-encrypted with the new password.</p>
+        <form id="form-password" class="form">
+          <label>Current password <input id="in-old-pass" type="password" autocomplete="current-password" maxlength="128" required></label>
+          <label>New password <input id="in-new-pass" type="password" autocomplete="new-password" maxlength="128" required></label>
+          <ul id="policy-new" class="policy"></ul>
+          <div class="row">
+            <button class="primary" type="submit">Change password</button>
+            <button id="btn-password-back" class="secondary" type="button">Back to chat</button>
+          </div>
+          <p id="err-password" class="error hidden" role="alert"></p>
+          <p id="ok-password" class="success hidden" role="status"></p>
+        </form>
       </section>
 
       <!-- Chat -->

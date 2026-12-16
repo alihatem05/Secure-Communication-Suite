@@ -7,15 +7,20 @@ Frame on the wire:   [4-byte big-endian length][payload]
 Message = one JSON object in a frame, with a "type" field:
     HELLO         handshake greeting (plaintext)
     KEY_EXCHANGE  the client's wrapped session key (plaintext; safe to send in the open)
-    AUTH          register / login / logout              (encrypted)
+    AUTH          register / login / logout / set_public_key / change_password
+                                                          (encrypted)
     MSG           a chat message, or the server's reply  (encrypted)
+    KEY           ask the server for a user's public key (encrypted)
     ERROR         something went wrong                   (plaintext or encrypted)
     PING          keep-alive from the client, no reply   (encrypted)
  
 After the handshake every frame is sealed by FrameCipher:
     payload = [8-byte counter][AES-256-GCM blob]
-    associated data = "secure-chat-v1|<direction>|<counter>"
-- Each direction has its own key and its own counter, starting at 0.
+    associated data = "secure-chat-v2|<direction>|<counter>"
+- Each direction has its own key and its own counter, starting at 0. The two keys
+  come from HKDF-SHA256 over the session key, salted with the handshake transcript
+  hash (both nonces, the server fingerprint and the wrapped key), so the keys of
+  one connection are useless on any other connection.
 - The receiver only accepts the exact next counter, so a replayed, dropped or
   reordered frame is rejected; a frame reflected back to its sender fails because
   the direction (and key) differ.
@@ -24,8 +29,10 @@ import json
 import socket
 import struct
  
+from Crypto.Hash import SHA256
+from Crypto.Protocol.KDF import HKDF
+
 from crypto import block_cipher
-from crypto.hashing import hmac_sha256
  
 MAX_FRAME_SIZE = 1024 * 1024            # 1 MiB
 _LEN = struct.Struct(">I")              # 4-byte unsigned length
@@ -37,9 +44,10 @@ AUTH = "AUTH"
 MSG = "MSG"
 ERROR = "ERROR"
 PING = "PING"
-MESSAGE_TYPES = {HELLO, KEY_EXCHANGE, AUTH, MSG, ERROR, PING}
+KEY = "KEY"
+MESSAGE_TYPES = {HELLO, KEY_EXCHANGE, AUTH, MSG, ERROR, PING, KEY}
  
-PROTOCOL_VERSION = "secure-chat-v1"
+PROTOCOL_VERSION = "secure-chat-v2"
 CLIENT_TO_SERVER = "c2s"
 SERVER_TO_CLIENT = "s2c"
  
@@ -116,9 +124,13 @@ def expect(msg: dict, msg_type: str) -> dict:
 # Encrypted frames
 # ============================================================================
  
-def derive_direction_keys(session_key: bytes) -> dict[str, bytes]:
-    """Two independent AES keys from one session key: one per direction."""
-    return {d: hmac_sha256(session_key, f"{PROTOCOL_VERSION}|key|{d}".encode())
+def derive_direction_keys(session_key: bytes, transcript: bytes = b"") -> dict[str, bytes]:
+    """Two independent AES-256 keys from one session key: one per direction.
+
+    HKDF-SHA256 with the handshake transcript hash as the salt, so both keys depend
+    on this connection's nonces and key offer, not only on the session key."""
+    return {d: HKDF(session_key, block_cipher.KEY_BYTES, transcript, SHA256,
+                    context=f"{PROTOCOL_VERSION}|key|{d}".encode("ascii"))
             for d in (CLIENT_TO_SERVER, SERVER_TO_CLIENT)}
  
  
@@ -133,8 +145,8 @@ class FrameCipher:
     Not thread-safe by itself: SecureChannel wraps it in locks.
     """
  
-    def __init__(self, session_key: bytes, is_server: bool):
-        keys = derive_direction_keys(session_key)
+    def __init__(self, session_key: bytes, is_server: bool, transcript: bytes = b""):
+        keys = derive_direction_keys(session_key, transcript)
         self.send_dir = SERVER_TO_CLIENT if is_server else CLIENT_TO_SERVER
         self.recv_dir = CLIENT_TO_SERVER if is_server else SERVER_TO_CLIENT
         self._send_key = keys[self.send_dir]

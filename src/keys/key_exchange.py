@@ -11,7 +11,9 @@ Flow (client -> server, or alice -> bob):
   knows who sent it and that nobody swapped it (authenticity). The signature is optional
   for a client talking to a server before login, when the client has no key yet.
 - `context` binds the key to its use (e.g. "chat-session:alice->server"), so a key
-  offer captured in one place can't be replayed somewhere else.
+  offer captured in one place can't be replayed somewhere else. The context is used
+  as the RSA-OAEP *label*, so it is part of the wrapped key itself: changing the
+  context field of an offer (signed or not) makes unwrapping fail.
 """
 import base64
  
@@ -27,6 +29,11 @@ class KeyExchangeError(Exception):
     """The key offer is malformed, unsigned when it must be signed, or forged."""
  
  
+def _label(context: str) -> bytes:
+    """OAEP label: binds the wrapped key to its context."""
+    return b"key-offer|" + context.encode("utf-8")
+
+
 def _signed_bytes(wrapped_key: bytes, context: str) -> bytes:
     return b"key-offer|" + context.encode("utf-8") + b"|" + wrapped_key
  
@@ -39,7 +46,7 @@ def create_offer(recipient_public: RSA.RsaKey,
     Returns (offer, session_key). `offer` is a JSON-friendly dict to send.
     """
     session_key = block_cipher.generate_key()
-    wrapped = public_key.encrypt(recipient_public, session_key)
+    wrapped = public_key.encrypt(recipient_public, session_key, label=_label(context))
     offer = {"context": context,
              "wrapped_key": base64.b64encode(wrapped).decode("ascii")}
     if sender_private is not None:
@@ -74,7 +81,7 @@ def accept_offer(offer: dict, recipient_private: RSA.RsaKey,
             raise KeyExchangeError("key offer signature is invalid")
  
     try:
-        session_key = public_key.decrypt(recipient_private, wrapped)
+        session_key = public_key.decrypt(recipient_private, wrapped, label=_label(context))
     except (ValueError, TypeError):
         raise KeyExchangeError("could not unwrap the session key") from None
     if len(session_key) != block_cipher.KEY_BYTES:

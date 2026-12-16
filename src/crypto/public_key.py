@@ -20,14 +20,17 @@ def import_public(pem: bytes) -> RSA.RsaKey:
     return RSA.import_key(pem)
  
  
-def encrypt(public_key: RSA.RsaKey, data: bytes) -> bytes:
-    """RSA-OAEP encrypt small data, e.g. an AES session key (max ~190 bytes)."""
-    return PKCS1_OAEP.new(public_key, hashAlgo=SHA256).encrypt(data)
+def encrypt(public_key: RSA.RsaKey, data: bytes, label: bytes = b"") -> bytes:
+    """RSA-OAEP encrypt small data, e.g. an AES session key (max ~190 bytes).
+
+    `label` is bound into the ciphertext: decrypt() fails unless it is given the same
+    label, so a wrapped key can't be moved to another context."""
+    return PKCS1_OAEP.new(public_key, hashAlgo=SHA256, label=label).encrypt(data)
  
  
-def decrypt(private_key: RSA.RsaKey, ciphertext: bytes) -> bytes:
-    """RSA-OAEP decrypt. Raises ValueError if the ciphertext is wrong."""
-    return PKCS1_OAEP.new(private_key, hashAlgo=SHA256).decrypt(ciphertext)
+def decrypt(private_key: RSA.RsaKey, ciphertext: bytes, label: bytes = b"") -> bytes:
+    """RSA-OAEP decrypt. Raises ValueError if the ciphertext or the label is wrong."""
+    return PKCS1_OAEP.new(private_key, hashAlgo=SHA256, label=label).decrypt(ciphertext)
  
  
 def sign(private_key: RSA.RsaKey, message: bytes) -> bytes:

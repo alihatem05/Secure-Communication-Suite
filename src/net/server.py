@@ -7,21 +7,44 @@ For each connection:
            {"type": "AUTH", "action": "login",    "username": ..., "password": ...}
               -> {"type": "AUTH", "status": "ok", "token": ..., "username": ...}
            {"type": "AUTH", "action": "logout"}
-    3. MSG messages, only after login:
+              -> ok, then the server CLOSES the connection, so the session keys are
+                 thrown away. The next login needs a new handshake with fresh keys.
+       After login:
+           {"type": "AUTH", "action": "set_public_key", "public_key": "<PEM>"}
+              registers the user's RSA public key for message signatures
+           {"type": "AUTH", "action": "change_password", "old_password": ...,
+            "new_password": ...}
+              -> {"type": "AUTH", "status": "ok", "token": <new token>}
+                 every older token of this user stops working
+    3. KEY requests, only after login:
+           {"type": "KEY", "token": ..., "username": "bob"}
+              -> {"type": "KEY", "username": "bob", "public_key": ..., "fingerprint": ...}
+       so clients get each other's public keys from the server (server-vouched keys).
+    4. MSG messages, only after login:
            {"type": "MSG", "token": ..., "to": "bob", "body": "hi",
-            "signature", "msg_id", "signed_at": optional, see net/client.py}
+            "signature": ..., "msg_id": ..., "signed_at": ...}   (see net/client.py)
               -> {"type": "MSG", "status": "stored", "id": 7}
        The token is checked on every message and must belong to the user who logged
        in on this connection. The sender is ALWAYS that user: a message that tries
        to set its own "from" is refused.
-    4. Each message is saved encrypted (storage.MessageStore), then pushed to the
-       recipient if they are online:
+       The server VERIFIES the RSA-PSS signature with the sender's registered public
+       key, checks that signed_at is within 5 minutes of its own clock and that the
+       msg_id is new for this sender, and refuses the message otherwise. With
+       require_signatures=True (the default) unsigned messages are refused too.
+    5. Each message is saved encrypted (storage.MessageStore), then pushed to the
+       recipient if they are online and their session is still valid:
            {"type": "MSG", "id": 7, "from": "alice", "to": "bob", "body": "hi",
             "sent_at": ..., "signature": ...}
        Messages for offline users are delivered the next time they log in.
  
 Any tampered, replayed or reordered frame ends the connection (the counters can't
 resynchronise after that).
+
+Session expiry: the token of a logged-in connection is checked again on every frame
+it sends (PINGs included) and before every message is pushed to it. Once it has
+expired, been revoked or been replaced by a password change, the server sends
+{"type": "ERROR", "reason": "session_expired"} and closes the connection; messages
+for that user stay stored and are delivered at their next login.
 
 Timeouts (all configurable on ChatServer, so tests can use small values):
     auth_timeout   a connection that is not logged in is closed after this many
@@ -46,18 +69,25 @@ import socket
 import sqlite3
 import threading
  
+import time
+
 from Crypto.PublicKey import RSA
  
 from authentication import AuthError, AuthService
-from storage.message_store import MessageStore, MessageStoreError
+from crypto import public_key
+from keys.key_exchange import fingerprint as key_fingerprint
+from storage.message_store import DuplicateMessageId, MessageStore, MessageStoreError
 
-from .protocol import AUTH, ERROR, MSG, PING, ProtocolError
+from .client import SIG_MAX_CLOCK_SKEW, verify_message
+from .protocol import AUTH, ERROR, KEY, MSG, PING, ProtocolError
 from .secure_channel import SecureChannel, server_handshake
  
 log = logging.getLogger("net.server")
  
 MAX_BODY_CHARS = 16 * 1024
 MAX_SIGNATURE_CHARS = 1024
+MAX_PUBLIC_KEY_CHARS = 4096
+MIN_USER_KEY_BITS = 2048
 MAX_CLIENTS = 100
 AUTH_TIMEOUT = 30.0                 # seconds without a frame before login
 IDLE_TIMEOUT = 10 * 60.0            # seconds without a frame after login
@@ -68,7 +98,9 @@ class ChatServer:
     def __init__(self, server_key: RSA.RsaKey, auth: AuthService, store: MessageStore,
                  host: str = "127.0.0.1", port: int = 0,
                  auth_timeout: float = AUTH_TIMEOUT, idle_timeout: float = IDLE_TIMEOUT,
-                 io_timeout: float = IO_TIMEOUT, max_clients: int = MAX_CLIENTS):
+                 io_timeout: float = IO_TIMEOUT, max_clients: int = MAX_CLIENTS,
+                 require_signatures: bool = True):
+        self.require_signatures = require_signatures
         self.auth_timeout, self.idle_timeout = auth_timeout, idle_timeout
         self.io_timeout, self.max_clients = io_timeout, max_clients
         self.server_key = server_key
@@ -76,7 +108,7 @@ class ChatServer:
         self.store = store
         self._listener = socket.create_server((host, port))
         self.address = self._listener.getsockname()[:2]      # real port if port was 0
-        self._online: dict[str, SecureChannel] = {}           # username -> channel
+        self._online: dict[str, dict] = {}                    # username -> session
         self._delivery_lock = threading.RLock()
         self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
@@ -146,11 +178,17 @@ class ChatServer:
                     log.info("closing %s: idle for %.0f s", addr, limit)
                     return
                 msg = channel.recv()
+                if session["user_id"] and not self._session_valid(session):
+                    self._expire(session)               # token expired or replaced
+                    return
                 try:
                     if msg["type"] == AUTH:
-                        self._handle_auth(session, msg)
+                        if self._handle_auth(session, msg) == "close":
+                            return                      # logout: drop this connection
                     elif msg["type"] == MSG:
                         self._handle_msg(session, msg)
+                    elif msg["type"] == KEY:
+                        self._handle_key(session, msg)
                     elif msg["type"] == PING:
                         pass                            # keep-alive: no reply needed
                     else:
@@ -178,11 +216,32 @@ class ChatServer:
             raise OSError("connection closed") from None
         return bool(readable)
 
-    def _handle_auth(self, session: dict, msg: dict) -> None:
+    # ---------------------------------------------------------------- sessions
+    def _session_valid(self, session: dict) -> bool:
+        """True while the session's token is genuine, unexpired, unrevoked and current."""
+        token = session.get("token")
+        return bool(token) and self.auth.verify_token(token) == session["user_id"]
+
+    def _expire(self, session: dict) -> None:
+        """Tell the client its session is over and close the connection."""
+        self._go_offline(session)
+        channel = session["channel"]
+        try:
+            channel.send(ERROR, error="session expired, please log in again",
+                         reason="session_expired")
+        except OSError:
+            pass
+        channel.close()
+
+    # ---------------------------------------------------------------- requests
+    def _handle_auth(self, session: dict, msg: dict) -> str | None:
+        """Handle one AUTH request. Returns "close" when the connection must end."""
         channel = session["channel"]
         action = msg.get("action")
         username, password = msg.get("username"), msg.get("password")
         try:
+            if action in ("set_public_key", "change_password") and not session["user_id"]:
+                raise AuthError("log in first")
             if action == "register":
                 if not isinstance(username, str) or not isinstance(password, str):
                     raise AuthError("username and password are required")
@@ -191,10 +250,12 @@ class ChatServer:
             elif action == "login":
                 if not isinstance(username, str) or not isinstance(password, str):
                     raise AuthError("username and password are required")
+                if session["user_id"]:
+                    # each login gets its own connection and session keys
+                    raise AuthError("already logged in; log out first")
                 token = self.auth.login(username, password)
                 user_id = self.auth.verify_token(token)
                 user = self.auth.store.get_by_id(user_id)
-                self._go_offline(session)               # if re-logging in on this connection
                 session.update(user_id=user_id, username=user.username, token=token)
                 channel.send(AUTH, status="ok", action="login", token=token,
                              username=user.username)
@@ -205,10 +266,42 @@ class ChatServer:
                 self._go_offline(session)
                 session.update(user_id=None, username=None, token=None)
                 channel.send(AUTH, status="ok", action="logout")
+                return "close"          # session keys are discarded with the connection
+            elif action == "set_public_key":
+                pem = msg.get("public_key")
+                key = _parse_user_public_key(pem)
+                changed = self.auth.set_public_key(session["user_id"], pem)
+                if changed:
+                    log.info("public key registered for %s", session["username"])
+                channel.send(AUTH, status="ok", action="set_public_key",
+                             fingerprint=key_fingerprint(key))
+            elif action == "change_password":
+                old, new = msg.get("old_password"), msg.get("new_password")
+                if not isinstance(old, str) or not isinstance(new, str):
+                    raise AuthError("old_password and new_password are required")
+                token = self.auth.change_password(session["username"], old, new)
+                session["token"] = token        # older tokens (other sessions) now fail
+                channel.send(AUTH, status="ok", action="change_password", token=token)
             else:
                 channel.send(ERROR, error="unknown AUTH action")
         except AuthError as exc:
             channel.send(ERROR, error=str(exc))
+        return None
+
+    def _handle_key(self, session: dict, msg: dict) -> None:
+        """Send back the registered public key of the user asked for."""
+        channel = session["channel"]
+        if session["user_id"] is None or self.auth.verify_token(msg.get("token")) \
+                != session["user_id"]:
+            channel.send(ERROR, error="not logged in (missing, invalid or someone else's token)")
+            return
+        username = msg.get("username")
+        pem = self.auth.public_key_of(username) if isinstance(username, str) else None
+        if pem is None:
+            channel.send(ERROR, error=f"no public key registered for {username!r}")
+            return
+        channel.send(KEY, username=username.strip().lower(), public_key=pem,
+                     fingerprint=key_fingerprint(public_key.import_public(pem.encode())))
  
     def _handle_msg(self, session: dict, msg: dict) -> None:
         channel = session["channel"]
@@ -240,18 +333,46 @@ class ChatServer:
                                       or isinstance(signed_at, bool)):
             channel.send(ERROR, error="invalid signed_at field")
             return
+        if signature is not None or self.require_signatures:
+            problem = self._signature_problem(session["username"], to, body, msg)
+            if problem:
+                channel.send(ERROR, error=problem)
+                return
 
-        stored = self.store.save(session["username"], to, body, signature,
-                                 msg_id=msg_id, signed_at=signed_at)
+        try:
+            stored = self.store.save(session["username"], to, body, signature,
+                                     msg_id=msg_id, signed_at=signed_at)
+        except DuplicateMessageId:
+            channel.send(ERROR, error="this signed message was already sent (same msg_id)")
+            return
         channel.send(MSG, status="stored", id=stored["id"])
         self._deliver(stored)
  
+    def _signature_problem(self, sender: str, to: str, body: str, msg: dict) -> str | None:
+        """Why the message's signature is not acceptable, or None if it is fine."""
+        if not msg.get("signature") or msg.get("msg_id") is None or msg.get("signed_at") is None:
+            return "messages must be signed (signature, msg_id and signed_at)"
+        pem = self.auth.public_key_of(sender)
+        if pem is None:
+            return "register your public key first (AUTH set_public_key)"
+        signed = {"from": sender, "to": to, "body": body, "signature": msg["signature"],
+                  "msg_id": msg["msg_id"], "signed_at": msg["signed_at"]}
+        if not verify_message(public_key.import_public(pem.encode()), signed):
+            return "invalid message signature"
+        if abs(msg["signed_at"] - time.time()) > SIG_MAX_CLOCK_SKEW:
+            return "message timestamp is too far from the server's clock"
+        return None
+
     # ---------------------------------------------------------------- delivery
     def _deliver(self, stored: dict) -> None:
         with self._delivery_lock:                       # only the lookup is locked
             target = self._online.get(stored["to"])
-        if target is not None:
-            self._send_to(target, stored)               # else: delivered at next login
+        if target is None:
+            return                                      # delivered at next login
+        if not self._session_valid(target):             # recipient's token ran out:
+            self._expire(target)                        # stays stored for next login
+            return
+        self._send_to(target["channel"], stored)
 
     def _send_to(self, target: SecureChannel, stored: dict) -> bool:
         """Push one stored message. Each message is claimed first, so it is sent once
@@ -270,7 +391,7 @@ class ChatServer:
     def _go_online(self, session: dict) -> None:
         """Register the user as online and push anything that arrived while away."""
         with self._delivery_lock:
-            self._online[session["username"]] = session["channel"]
+            self._online[session["username"]] = session
         for stored in self.store.pending_for(session["username"], skip_unreadable=True):
             if not self._send_to(session["channel"], stored):
                 break
@@ -278,10 +399,24 @@ class ChatServer:
     def _go_offline(self, session: dict) -> None:
         with self._delivery_lock:
             name = session.get("username")
-            if name and self._online.get(name) is session["channel"]:
+            if name and self._online.get(name) is session:
                 del self._online[name]
  
  
+def _parse_user_public_key(pem) -> RSA.RsaKey:
+    """Check a PEM a user wants to register: an RSA public key of at least 2048 bits."""
+    if not isinstance(pem, str) or len(pem) > MAX_PUBLIC_KEY_CHARS:
+        raise AuthError("public_key must be a PEM string")
+    try:
+        key = public_key.import_public(pem.encode("ascii"))
+    except (ValueError, IndexError, TypeError, UnicodeError):
+        raise AuthError("public_key is not a valid RSA public key") from None
+    if key.has_private() or key.size_in_bits() < MIN_USER_KEY_BITS:
+        raise AuthError(f"public_key must be a public RSA key of at least "
+                        f"{MIN_USER_KEY_BITS} bits")
+    return key
+
+
 # ============================================================================
 # Command line
 # ============================================================================

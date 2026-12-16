@@ -91,7 +91,7 @@ def test_lying_fingerprint_rejected(server_key, other_key):
     t.start()
     decode_message(recv_frame(s))                                # client HELLO
     send_frame(s, encode_message(
-        "HELLO", version="secure-chat-v1",
+        "HELLO", version="secure-chat-v2",
         public_key=public_key.export_public(other_key).decode(),
         fingerprint=key_exchange.fingerprint(server_key.publickey()), nonce="00" * 16))
     t.join(5)
@@ -104,7 +104,7 @@ def test_offer_for_wrong_key_rejected(server_key, other_key):
     """The client wraps the session key for a key the server doesn't hold."""
     c, s = socket.socketpair()
     srv = run_server(s, server_key)
-    send_frame(c, encode_message("HELLO", version="secure-chat-v1", nonce="ab" * 16))
+    send_frame(c, encode_message("HELLO", version="secure-chat-v2", nonce="ab" * 16))
     hello = decode_message(recv_frame(c))
     ctx = secure_channel.handshake_context(hello["fingerprint"], "ab" * 16, hello["nonce"])
     offer, _ = key_exchange.create_offer(other_key.publickey(), context=ctx)
@@ -119,7 +119,7 @@ def test_replayed_offer_rejected(server_key):
     # connection 1: record the client's offer
     c1, s1 = socket.socketpair()
     run_server(s1, server_key)
-    send_frame(c1, encode_message("HELLO", version="secure-chat-v1", nonce="ab" * 16))
+    send_frame(c1, encode_message("HELLO", version="secure-chat-v2", nonce="ab" * 16))
     hello1 = decode_message(recv_frame(c1))
     ctx1 = secure_channel.handshake_context(hello1["fingerprint"], "ab" * 16, hello1["nonce"])
     offer, _ = key_exchange.create_offer(server_key.publickey(), context=ctx1)
@@ -128,7 +128,7 @@ def test_replayed_offer_rejected(server_key):
     # connection 2: replay the same HELLO and offer
     c2, s2 = socket.socketpair()
     srv2 = run_server(s2, server_key)
-    send_frame(c2, encode_message("HELLO", version="secure-chat-v1", nonce="ab" * 16))
+    send_frame(c2, encode_message("HELLO", version="secure-chat-v2", nonce="ab" * 16))
     recv_frame(c2)
     send_frame(c2, encode_message(KEY_EXCHANGE, offer=offer))
     srv2["thread"].join(5)
@@ -183,3 +183,81 @@ def test_concurrent_sends_keep_counter_order(server_key):
         t.join()
     assert len(received) == 80
  
+
+# ----------------------------------------------------------------------------
+# The key offer is bound to this handshake (review issue 1)
+# ----------------------------------------------------------------------------
+
+def record_offer(server_key):
+    """Run the start of a real handshake and return (hello, offer, session key)."""
+    c, s = socket.socketpair()
+    run_server(s, server_key)
+    send_frame(c, encode_message("HELLO", version="secure-chat-v2", nonce="ab" * 16))
+    hello = decode_message(recv_frame(c))
+    ctx = secure_channel.handshake_context(hello["fingerprint"], "ab" * 16, hello["nonce"])
+    offer, session_key = key_exchange.create_offer(server_key.publickey(), context=ctx)
+    send_frame(c, encode_message(KEY_EXCHANGE, offer=offer))
+    return hello, offer, session_key
+
+
+def test_replayed_offer_with_rewritten_context_rejected(server_key):
+    """An attacker replays an old wrapped key but writes the NEW connection's context
+    next to it. The context is the OAEP label, so the old key does not unwrap."""
+    _, old_offer, _ = record_offer(server_key)
+
+    c2, s2 = socket.socketpair()
+    srv2 = run_server(s2, server_key)
+    send_frame(c2, encode_message("HELLO", version="secure-chat-v2", nonce="ab" * 16))
+    hello2 = decode_message(recv_frame(c2))
+    ctx2 = secure_channel.handshake_context(hello2["fingerprint"], "ab" * 16, hello2["nonce"])
+    forged = {**old_offer, "context": ctx2}                  # passes the context check
+    send_frame(c2, encode_message(KEY_EXCHANGE, offer=forged))
+    srv2["thread"].join(5)
+    assert isinstance(srv2["error"], HandshakeError)
+    assert "unwrap" in str(srv2["error"])
+
+
+def test_frame_keys_depend_on_the_handshake_transcript():
+    """Even with the same session key, frames from one handshake can't be opened
+    in another, because the frame keys are derived from the transcript too."""
+    from net.protocol import FrameCipher, derive_direction_keys
+    key = b"k" * 32
+    assert derive_direction_keys(key, b"t1") != derive_direction_keys(key, b"t2")
+    old_client = FrameCipher(key, is_server=False, transcript=b"old handshake")
+    new_server = FrameCipher(key, is_server=True, transcript=b"new handshake")
+    frame = old_client.seal(b'{"type": "AUTH"}')
+    with pytest.raises(ProtocolError, match="authentication"):
+        new_server.open(frame)
+
+
+def test_both_sides_derive_the_same_transcript(server_key):
+    client, server = connected(server_key)
+    assert client.transcript == server.transcript and len(client.transcript) == 32
+
+
+def test_client_rejects_a_confirmation_for_another_transcript(server_key):
+    """The server's encrypted confirmation must repeat the transcript hash."""
+    c, s = socket.socketpair()
+    result = {}
+
+    def fake_server():
+        hello = decode_message(recv_frame(s))
+        fp = key_exchange.fingerprint(server_key.publickey())
+        send_frame(s, encode_message("HELLO", version="secure-chat-v2",
+                                     public_key=public_key.export_public(server_key).decode(),
+                                     fingerprint=fp, nonce="cd" * 16))
+        offer = decode_message(recv_frame(s))["offer"]
+        ctx = secure_channel.handshake_context(fp, hello["nonce"], "cd" * 16)
+        key = key_exchange.accept_offer(offer, server_key, expected_context=ctx)
+        transcript = secure_channel.transcript_hash(fp, hello["nonce"], "cd" * 16, offer)
+        chan = secure_channel.SecureChannel(s, key, is_server=True, transcript=transcript)
+        chan.send(KEY_EXCHANGE, status="ok", transcript="00" * 32)    # wrong hash
+
+    t = threading.Thread(target=fake_server)
+    t.start()
+    try:
+        client_handshake(c)
+    except HandshakeError as exc:
+        result["error"] = exc
+    t.join(5)
+    assert "did not confirm" in str(result["error"])

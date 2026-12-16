@@ -79,3 +79,14 @@ def test_fingerprint_differs_per_key(keys):
     assert fingerprint(keys["alice"]) != fingerprint(keys["bob"])
     assert fingerprint(keys["alice"]) == fingerprint(keys["alice"].publickey())
  
+
+def test_context_is_bound_to_the_wrapped_key(keys):
+    """Changing the context field of an unsigned offer makes it fail to unwrap
+    (the context is the RSA-OAEP label), even without expected_context."""
+    offer, k1 = create_offer(keys["bob"].publickey(), context="session-1")
+    assert accept_offer(offer, keys["bob"]) == k1
+    with pytest.raises(KeyExchangeError, match="unwrap"):
+        accept_offer({**offer, "context": "session-2"}, keys["bob"])
+    with pytest.raises(KeyExchangeError, match="unwrap"):
+        accept_offer({**offer, "context": "session-2"}, keys["bob"],
+                     expected_context="session-2")
