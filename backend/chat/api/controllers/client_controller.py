@@ -3,6 +3,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from backend.chat.client_tcp import ServerConnection, connections_lock, server_connections
+from backend.chat.crypto.hashing import message_digest
 from backend.chat.schemas.auth import LoginRequest, TokenResponse
 from backend.chat.schemas.chat import MessageSubmission
 from backend.chat.services.auth.auth_service import authenticate_user
@@ -12,8 +13,16 @@ from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
 router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False)
 
-async def get_current_username(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
-    username = decode_access_token(credentials.credentials) if credentials else None
+
+async def get_current_username(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
+    username = (
+        decode_access_token(
+            credentials.credentials,
+            request.app.state.key_manager.get_or_create_secret_key("jwt_signing"),
+        )
+        if credentials
+        else None
+    )
     if username is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -23,7 +32,7 @@ async def get_current_username(credentials: HTTPAuthorizationCredentials | None 
     return username
 
 
-async def _discard(username: str, connection: ServerConnection) -> None:
+async def _discard(username: str, connection: ServerConnection):
     async with connections_lock:
         if server_connections.get(username) is connection:
             del server_connections[username]
@@ -31,7 +40,7 @@ async def _discard(username: str, connection: ServerConnection) -> None:
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(credentials: LoginRequest, request: Request) -> TokenResponse:
+async def login(credentials: LoginRequest, request: Request):
     username = credentials.username.strip()
     async with request.app.state.session_factory() as session:
         user = await authenticate_user(session, username, credentials.password)
@@ -41,7 +50,10 @@ async def login(credentials: LoginRequest, request: Request) -> TokenResponse:
             detail="Invalid username or password.",
         )
 
-    access_token = create_access_token(username)
+    access_token = create_access_token(
+        username,
+        request.app.state.key_manager.get_or_create_secret_key("jwt_signing"),
+    )
 
     connection = ServerConnection(SERVER_TCP_HOST, SERVER_TCP_PORT)
     try:
@@ -67,7 +79,7 @@ async def login(credentials: LoginRequest, request: Request) -> TokenResponse:
 
 
 @router.get("/me")
-async def get_current_user(username: str = Depends(get_current_username)):
+async def get_current_user(username: str = Depends(get_current_username)) -> dict[str, str]:
     if username not in server_connections:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -77,7 +89,7 @@ async def get_current_user(username: str = Depends(get_current_username)):
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(username: str = Depends(get_current_username),):
+async def logout(username: str = Depends(get_current_username)) -> Response:
     async with connections_lock:
         connection = server_connections.pop(username, None)
     if connection is not None:
@@ -86,7 +98,11 @@ async def logout(username: str = Depends(get_current_username),):
 
 
 @router.post("/messages")
-async def send_message(message: MessageSubmission, username: str = Depends(get_current_username)):
+async def send_message(
+    message: MessageSubmission,
+    request: Request,
+    username: str = Depends(get_current_username),
+):
     connection = server_connections.get(username)
     if connection is None:
         raise HTTPException(
@@ -95,14 +111,17 @@ async def send_message(message: MessageSubmission, username: str = Depends(get_c
         )
 
     message_id = str(uuid4())
-    timestamp = datetime.now(timezone.utc)
     payload = {
         "type": "message",
         "id": message_id,
         "sender": username,
         "text": message.text,
-        "timestamp": timestamp.isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    payload["digest"] = message_digest(
+        payload,
+        request.app.state.key_manager.get_or_create_secret_key("message_hmac"),
+    )
 
     try:
         response = await connection.request(payload)
@@ -117,7 +136,7 @@ async def send_message(message: MessageSubmission, username: str = Depends(get_c
         raise HTTPException(
             status_code=(
                 status.HTTP_422_UNPROCESSABLE_ENTITY
-                if response.get("code") == "invalid_message"
+                if response.get("code") in {"invalid_message", "integrity_failed"}
                 else status.HTTP_502_BAD_GATEWAY
             ),
             detail=response.get("detail", "The server rejected the message."),
@@ -127,5 +146,4 @@ async def send_message(message: MessageSubmission, username: str = Depends(get_c
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The server returned an invalid message acknowledgement.",
         )
-
     return {"id": message_id, "status": "sent"}

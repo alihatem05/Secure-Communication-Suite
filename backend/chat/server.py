@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from backend.chat.api.server_router import router as chat_router
+from backend.chat.crypto.key_manager import create_application_key_manager
 from backend.chat.models.base import Base
 from backend.chat.server_tcp import start_tcp_server
 from backend.config import CLIENT_URL, SERVER_DATABASE_URL, SERVER_PAGE_DIR
@@ -17,6 +18,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.session_factory = session_factory
     tcp_server: asyncio.Server | None = None
     try:
+        app.state.key_manager = create_application_key_manager()
         await init_db(engine, Base.metadata)
         tcp_server = await start_tcp_server(app)
         yield

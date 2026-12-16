@@ -6,6 +6,7 @@ __pycache__/
 
 # Backend
 backend/.env
+backend/keystore/
 backend/app.db
 backend/server_app.db
 backend/client_app.db

@@ -3,37 +3,78 @@ import json
 import time
 import base64
 import hashlib
+import tempfile
 from typing import Dict, Optional, Tuple
-
-from Crypto.Cipher import AES, PKCS1_OAEP
-from Crypto.PublicKey import RSA, ECC
-from Crypto.Protocol.KDF import PBKDF2, HKDF
-from Crypto.Hash import SHA256
-from Crypto.Random import get_random_bytes
-
 
 class KeyManagementError(Exception):
     pass
 
-
 class KeyManager:
     AES_KEY_SIZE = 16
     RSA_KEY_SIZE = 2048
-    ECC_CURVE = "P-256"
     PBKDF2_ITERATIONS = 200_000
     DEFAULT_TTL_SECONDS = 3600
+    SECURITY_KEY_SIZES = {
+        "jwt_signing": 32,
+        "message_hmac": 32,
+    }
 
-    def __init__(self, storage_dir: str = "keystore"):
-        self.storage_dir = storage_dir
+    def __init__(self, storage_dir: str | os.PathLike[str] = "keystore"):
+        self.storage_dir = os.fspath(storage_dir)
         os.makedirs(self.storage_dir, exist_ok=True)
         self.registry_path = os.path.join(self.storage_dir, "key_registry.json")
         self._active_session_keys: Dict[str, bytearray] = {}
+        self._secret_keys: Dict[str, bytes] = {}
         self._load_registry()
+
+    def get_or_create_secret_key(
+        self, name: str, initial_key: bytes | None = None
+    ) -> bytes:
+        key_size = self.SECURITY_KEY_SIZES.get(name)
+        if key_size is None:
+            raise KeyManagementError(f"Unsupported security key name: '{name}'.")
+        if name in self._secret_keys:
+            return self._secret_keys[name]
+
+        key_path = os.path.join(self.storage_dir, f"{name}.key")
+        exact_size = name == "message_hmac"
+        if not os.path.exists(key_path):
+            key = initial_key if initial_key is not None else os.urandom(key_size)
+            if len(key) < key_size or (exact_size and len(key) != key_size):
+                raise KeyManagementError(
+                    f"Key '{name}' must be "
+                    f"{'exactly' if exact_size else 'at least'} {key_size} bytes."
+                )
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=f".{name}-", dir=self.storage_dir
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as key_file:
+                    key_file.write(key)
+                    key_file.flush()
+                    os.fsync(key_file.fileno())
+                try:
+                    os.link(temporary_path, key_path)
+                except FileExistsError:
+                    pass
+            finally:
+                if os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+
+        with open(key_path, "rb") as key_file:
+            key = key_file.read()
+        if len(key) < key_size or (exact_size and len(key) != key_size):
+            raise KeyManagementError(
+                f"Stored key '{name}' is invalid; expected "
+                f"{'exactly' if exact_size else 'at least'} {key_size} bytes."
+            )
+        self._secret_keys[name] = key
+        return key
 
     def generate_aes128_key(
         self, owner: str, ttl_seconds: int = DEFAULT_TTL_SECONDS
     ) -> Tuple[str, bytes]:
-        raw_key = get_random_bytes(self.AES_KEY_SIZE)
+        raw_key = os.urandom(self.AES_KEY_SIZE)
         key_id = self._register_symmetric_key(raw_key, owner, ttl_seconds)
         return key_id, raw_key
 
@@ -44,7 +85,7 @@ class KeyManager:
             raise KeyManagementError(
                 f"Invalid AES-128 key length: expected 16 bytes, got {len(raw_key)}."
             )
-        key_id = hashlib.sha256(raw_key + get_random_bytes(8)).hexdigest()[:16]
+        key_id = hashlib.sha256(raw_key + os.urandom(8)).hexdigest()[:16]
         now = int(time.time())
 
         self._active_session_keys[key_id] = bytearray(raw_key)
@@ -61,6 +102,8 @@ class KeyManager:
         return key_id
 
     def generate_rsa_keypair(self, user_id: str, passphrase: str) -> bytes:
+        from Crypto.PublicKey import RSA
+
         self._validate_passphrase(passphrase)
         key = RSA.generate(self.RSA_KEY_SIZE)
 
@@ -74,20 +117,6 @@ class KeyManager:
         self._write_user_keys(user_id, "RSA-2048", pub_pem, encrypted_priv_pem)
         return pub_pem
 
-    def generate_ecc_keypair(self, user_id: str, passphrase: str) -> bytes:
-        self._validate_passphrase(passphrase)
-        key = ECC.generate(curve=self.ECC_CURVE)
-
-        encrypted_priv_pem = key.export_key(
-            format="PEM",
-            passphrase=passphrase,
-            use_pkcs8=True,
-            protection="scryptAndAES128-CBC",
-        ).encode("utf-8")
-        pub_pem = key.public_key().export_key(format="PEM").encode("utf-8")
-        self._write_user_keys(user_id, f"ECC-{self.ECC_CURVE}", pub_pem, encrypted_priv_pem)
-        return pub_pem
-
     def load_public_key(self, user_id: str) -> bytes:
         user_meta = self.registry["users"].get(user_id)
         if not user_meta or not os.path.exists(user_meta["public_key_path"]):
@@ -96,6 +125,8 @@ class KeyManager:
             return f.read()
 
     def load_private_key(self, user_id: str, passphrase: str):
+        from Crypto.PublicKey import RSA
+
         user_meta = self.registry["users"].get(user_id)
         if not user_meta or not os.path.exists(user_meta["private_key_path"]):
             raise KeyManagementError(f"Private key for user '{user_id}' not found.")
@@ -104,9 +135,7 @@ class KeyManager:
             encrypted_pem = f.read()
 
         try:
-            if user_meta["algorithm"].startswith("RSA"):
-                return RSA.import_key(encrypted_pem, passphrase=passphrase)
-            return ECC.import_key(encrypted_pem, passphrase=passphrase)
+            return RSA.import_key(encrypted_pem, passphrase=passphrase)
         except (ValueError, IndexError) as exc:
             raise KeyManagementError(
                 "Invalid passphrase or corrupted private key file."
@@ -115,6 +144,10 @@ class KeyManager:
     def store_symmetric_key(
         self, key_id: str, raw_key: bytes, master_passphrase: str
     ) -> None:
+        from Crypto.Cipher import AES
+        from Crypto.Hash import SHA256
+        from Crypto.Protocol.KDF import PBKDF2
+
         if len(raw_key) != self.AES_KEY_SIZE:
             raise KeyManagementError(
                 f"Expected 16-byte AES-128 key, got {len(raw_key)} bytes."
@@ -122,7 +155,7 @@ class KeyManager:
         if key_id not in self.registry["symmetric_keys"]:
             raise KeyManagementError(f"Unknown key_id: '{key_id}'.")
 
-        salt = get_random_bytes(16)
+        salt = os.urandom(16)
         kek = PBKDF2(
             master_passphrase,
             salt,
@@ -145,6 +178,10 @@ class KeyManager:
     def retrieve_symmetric_key(
         self, key_id: str, master_passphrase: Optional[str] = None
     ) -> bytes:
+        from Crypto.Cipher import AES
+        from Crypto.Hash import SHA256
+        from Crypto.Protocol.KDF import PBKDF2
+
         meta = self.registry["symmetric_keys"].get(key_id)
         if not meta:
             raise KeyManagementError(f"Key ID '{key_id}' not found.")
@@ -187,6 +224,10 @@ class KeyManager:
         return raw_key
 
     def wrap_aes_key_rsa(self, aes_key: bytes, recipient_public_pem: bytes) -> bytes:
+        from Crypto.Cipher import PKCS1_OAEP
+        from Crypto.Hash import SHA256
+        from Crypto.PublicKey import RSA
+
         if len(aes_key) != self.AES_KEY_SIZE:
             raise KeyManagementError("Only 16-byte AES-128 keys are supported.")
         recipient_key = RSA.import_key(recipient_public_pem)
@@ -201,6 +242,9 @@ class KeyManager:
         owner: str = "rsa_session",
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
     ) -> Tuple[str, bytes]:
+        from Crypto.Cipher import PKCS1_OAEP
+        from Crypto.Hash import SHA256
+
         priv_key = self.load_private_key(recipient_id, passphrase)
         cipher_rsa = PKCS1_OAEP.new(priv_key, hashAlgo=SHA256)
         try:
@@ -213,40 +257,7 @@ class KeyManager:
         key_id = self._register_symmetric_key(raw_key, owner, ttl_seconds)
         return key_id, raw_key
 
-    def derive_shared_aes_key_ecdh(
-        self,
-        local_user_id: str,
-        local_passphrase: str,
-        peer_public_pem: bytes,
-        salt: Optional[bytes] = None,
-        ttl_seconds: int = DEFAULT_TTL_SECONDS,
-    ) -> Tuple[str, bytes, bytes]:
-        local_priv = self.load_private_key(local_user_id, local_passphrase)
-        peer_pub = ECC.import_key(peer_public_pem)
-
-        if not isinstance(local_priv, ECC.EccKey) or not isinstance(peer_pub, ECC.EccKey):
-            raise KeyManagementError("Both keys must be ECC keys for ECDH exchange.")
-
-        shared_point = peer_pub.pointQ * local_priv.d
-        shared_secret = int(shared_point.x).to_bytes(32, byteorder="big")
-
-        used_salt = salt if salt is not None else get_random_bytes(16)
-        raw_key = HKDF(
-            master=shared_secret,
-            key_len=self.AES_KEY_SIZE,
-            salt=used_salt,
-            hashmod=SHA256,
-            context=b"CSE461-AES128-SessionKey",
-        )
-
-        key_id = self._register_symmetric_key(
-            raw_key, owner=f"ecdh_{local_user_id}", ttl_seconds=ttl_seconds
-        )
-        return key_id, raw_key, used_salt
-
-    def rotate_aes_key(
-        self, old_key_id: str, owner: str, ttl_seconds: int = DEFAULT_TTL_SECONDS
-    ) -> Tuple[str, bytes]:
+    def rotate_aes_key(self, old_key_id: str, owner: str, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> Tuple[str, bytes]:
         self.revoke_key(old_key_id)
         return self.generate_aes128_key(owner=owner, ttl_seconds=ttl_seconds)
 
@@ -260,21 +271,6 @@ class KeyManager:
             self.registry["symmetric_keys"][key_id]["revoked"] = True
             self.registry["symmetric_keys"][key_id]["wrapped_storage"] = None
             self._save_registry()
-
-    def get_key_metadata(self, key_id: str) -> dict:
-        meta = self.registry["symmetric_keys"].get(key_id)
-        if not meta:
-            raise KeyManagementError(f"Key ID '{key_id}' not found.")
-        return {
-            "key_id": key_id,
-            "owner": meta["owner"],
-            "algorithm": meta["algorithm"],
-            "key_size_bits": meta["key_size_bytes"] * 8,
-            "created_at": meta["created_at"],
-            "expires_at": meta["expires_at"],
-            "revoked": meta["revoked"],
-            "stored_encrypted_on_disk": meta["wrapped_storage"] is not None,
-        }
 
     def _validate_passphrase(self, passphrase: str) -> None:
         if not passphrase or len(passphrase) < 8:
