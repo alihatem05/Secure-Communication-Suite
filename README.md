@@ -1,108 +1,81 @@
 # Secure Communication Suite
 
-A two-service chat application. The client owns browser authentication and its user database. The server accepts TCP messages, stores them, and serves the inbox.
+A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, bcrypt, JWTs, and HMAC-SHA-256 message integrity.
 
-## Architecture
+## Overview
+
+The suite separates identity from message delivery:
+
+- The **client service** owns browser login and user credentials.
+- The **server service** receives authenticated application messages, stores history, and broadcasts it to inbox browsers.
+- The browser uses HTTP for login and sending, TCP for client-to-server delivery, and WebSocket for live inbox updates.
 
 ```text
-Browser A
-   | HTTP on localhost
-   v
-Client FastAPI (:8001)
-   | raw TCP :9000, 4-byte length-prefixed JSON
-   v
-Server TCP listener (inside Server FastAPI :8000)
-   | stores message in server_app.db, then broadcasts
-   v
-Server FastAPI -- WebSocket /ws/inbox --> Browser B
+Login browser -> Client HTTP API (:8001)
+                       |
+                       | JWT for HTTP authorization
+                       v
+Client chat page -> Client HTTP API -> TCP socket (:9000) -> Server service (:8000)
+                                                                   |
+                                                                   v
+                                                     SQLite history + WebSocket inbox
 ```
-
-The client validates browser logins against users stored in `client_app.db`. After a successful local login, the client app opens a TCP connection to the server. It does not forward passwords or JWTs; the server accepts the sender name in each message, stores it in `server_app.db`, then acknowledges and broadcasts it.
 
 ## Features
 
-- Client-owned user authentication using bcrypt password verification.
-- Client login returns a local JWT; the client API validates it before forwarding messages.
-- One long-lived TCP connection per logged-in username, with one reconnect attempt if the connection fails.
-- Length-prefixed UTF-8 JSON frames over raw TCP.
-- HMAC-SHA-256 message integrity validation using a persistent shared key.
-- Persistent key management for the HMAC and JWT signing keys.
-- Persistent server message history plus live WebSocket inbox updates.
-- Client-side user storage, with a seed script for local `alice` and `bob` accounts.
+- Local username/password login with bcrypt password hashes
+- JWT-based authorization for client HTTP endpoints
+- Persistent JWT signing and HMAC keys
+- Per-user, reconnectable TCP connections
+- Length-prefixed UTF-8 JSON transport
+- HMAC-SHA-256 message integrity verification
+- Persistent server-side message history
+- Live server inbox updates over WebSocket
+- Separate client and server SQLite databases
+- Static HTML, CSS, and JavaScript frontends
 
 ## Technology
 
-- Python 3.11+, FastAPI, and Uvicorn.
-- SQLAlchemy async and `aiosqlite`.
-- Passlib/bcrypt, `python-jose` JWT authentication, and HMAC-SHA-256 integrity.
-- Standard-library `asyncio`, `struct`, `json`, and `uuid` for TCP transport and message IDs.
-- Static HTML, CSS, and JavaScript frontend; this repository does not currently contain a React app or frontend build system.
+- Python and FastAPI
+- Uvicorn
+- SQLAlchemy async with `aiosqlite`
+- Pydantic
+- Passlib and bcrypt
+- `python-jose`
+- Python `asyncio`
+- SQLite
+- Browser JavaScript and WebSocket
 
-## Project structure
+## Project layout
 
 ```text
 backend/
-  config.py                    Database, URL, and TCP settings
-  database.py                  Per-service database engine/session creation
-  requirements.txt             Python dependencies
+  config.py
+  database.py
   chat/
-    client.py                  Client FastAPI app and client DB/TCP/key lifespan
-    server.py                  Server FastAPI app and TCP/key listener lifespan
-    client_tcp.py              Per-user TCP connection manager
-    server_tcp.py              HMAC-verified TCP message handler
+    client.py
+    server.py
+    client_tcp.py
+    server_tcp.py
+    api/controllers/
     crypto/
-      hashing.py               Canonical message HMAC generation and verification
-      key_manager.py           Persistent JWT and HMAC key storage
-    net/
-      framing.py               Length-prefixed JSON frame helpers
-    api/
-      controllers/
-        client_controller.py   Local login, JWT validation, and TCP forwarding
-        chat_controller.py     Server persistence and inbox broadcasting
     models/
-      base.py                  Separate server and client metadata
-      user.py                  Client-side user model
-      message.py               Server-side message model
+    net/
     schemas/
-      auth.py                  Login and JWT response schemas
-      chat.py                  Client and server message schemas
     services/auth/
-      auth_service.py          Client-side credential lookup
-      jwt.py                   JWT creation and validation with a managed key
-      password.py              Existing bcrypt verification and hashing
-seed_users.py                  Add demo users to the client database
 frontend/
-  login/                       Login HTML, JavaScript, and CSS
-  client/                      Message composer HTML, JavaScript, and CSS
-  server/                      Inbox HTML, JavaScript, and CSS
-tests/
-  test_key_manager.py          Persistent key storage tests
-.gitignore
+  login/
+  client/
+  server/
+seed_users.py
 README.md
+REPOSITORY_CONTEXT.md
+CSE461 Project Specification.pdf
 ```
 
-The key manager stores the JWT signing key and message HMAC key under `backend/keystore/` by default. Both local services use this same directory. Set `KEY_STORE_DIR` when the services need a different shared location, and restrict access to that directory. The key files are generated on first startup and stored as raw key material, not encrypted at rest; do not delete or replace them while tokens or messages are in use. Existing `JWT_SECRET` values are used only to seed the managed JWT key when no key file exists.
+## Setup
 
-## Configuration
-
-The app loads `backend/.env`. Create that file with the settings below if it does not exist. A persistent JWT signing key is generated automatically; optionally set `JWT_SECRET` once to bootstrap the key from an existing deployment.
-
-```dotenv
-SERVER_DATABASE_URL=sqlite+aiosqlite:///./backend/server_app.db
-CLIENT_DATABASE_URL=sqlite+aiosqlite:///./backend/client_app.db
-KEY_STORE_DIR=./backend/keystore
-JWT_EXPIRY_MINUTES=60
-CLIENT_URL=http://127.0.0.1:8001
-SERVER_URL=http://127.0.0.1:8000
-SERVER_TCP_HOST=127.0.0.1
-SERVER_TCP_PORT=9000
-```
-
-The client database contains `users`; the server database contains `chat_messages`. Each service opens and creates tables in its own database. The client never connects to the server database. An older server database may retain an unused `users` table from a previous version.
-
-## Run locally
-
-From the repository root in PowerShell:
+Requires Python 3.11 or newer.
 
 ```powershell
 python -m venv .venv
@@ -110,49 +83,102 @@ python -m venv .venv
 python -m pip install -r backend\requirements.txt
 ```
 
-Create the accounts configured in the seed script:
+Create `backend/.env`:
+
+```dotenv
+SERVER_DATABASE_URL=sqlite+aiosqlite:///./backend/server_app.db
+CLIENT_DATABASE_URL=sqlite+aiosqlite:///./backend/client_app.db
+KEY_STORE_DIR=./backend/keystore
+JWT_SECRET=replace-with-a-long-random-secret
+JWT_EXPIRY_MINUTES=60
+CLIENT_URL=http://127.0.0.1:8001
+SERVER_URL=http://127.0.0.1:8000
+SERVER_TCP_HOST=127.0.0.1
+SERVER_TCP_PORT=9000
+```
+
+Replace `JWT_SECRET` before real use. It only seeds `backend/keystore/jwt_signing.key` if that file does not already exist. The HMAC key is generated automatically.
+
+Seed the local demo users:
 
 ```powershell
 python seed_users.py
 ```
 
-Use the usernames and passwords configured in `seed_users.py` to log in. These accounts are for local development only.
+The seed script creates:
 
-Start the server first so its TCP listener is ready:
+| Username | Display name |
+| --- | --- |
+| `ali_hatem05` | Ali Hatem |
+| `wael` | Youssef Wael |
+
+The passwords are development credentials defined in `seed_users.py`.
+
+## Run
+
+Start the server first:
 
 ```powershell
 python -m uvicorn backend.chat.server:app --host 127.0.0.1 --port 8000
 ```
 
-Start the client in another terminal:
+Start the client in a second terminal:
 
 ```powershell
 python -m uvicorn backend.chat.client:app --host 127.0.0.1 --port 8001
 ```
 
-Open <http://127.0.0.1:8001/> to log in and send a message. The server inbox is at <http://127.0.0.1:8000/>.
+Open:
 
-## Message protocol
+- Client login: <http://127.0.0.1:8001/>
+- Client chat: <http://127.0.0.1:8001/chat>
+- Server inbox: <http://127.0.0.1:8000/>
 
-The client checks the username and password against its own database, then opens a TCP connection without an authentication handshake. It sends messages in this format:
+## HTTP and WebSocket endpoints
 
-```json
-{"type":"message","id":"<uuid>","sender":"alice","text":"Hello","timestamp":"<ISO timestamp>","digest":"<HMAC-SHA-256 hex>"}
-```
+### Client service
 
-The digest covers the canonical JSON representation of `type`, `id`, `sender`, `text`, and `timestamp`; the `digest` field itself is not included. The server verifies the HMAC before validating and storing the message, then broadcasts it to connected `/ws/inbox` clients and replies with `{"type":"ack","id":"<uuid>"}`. The server also exposes `GET /api/messages` for persisted history.
-
-## HTTP routes
-
-| App | Route | Purpose |
+| Method | Route | Purpose |
 | --- | --- | --- |
-| Client | `POST /api/login` | Validate local credentials, connect to the TCP server, and return a local JWT |
-| Client | `GET /api/me` | Validate the local JWT and return the username |
-| Client | `POST /api/logout` | Close that username's TCP connection |
-| Client | `POST /api/messages` | Validate the JWT and forward a message over TCP |
-| Server | `GET /api/messages` | Read persisted messages |
-| Server | `WS /ws/inbox` | Send stored history and live message updates |
+| `GET` | `/` | Login page |
+| `POST` | `/api/login` | Authenticate, return JWT, and open TCP connection |
+| `GET` | `/api/me` | Validate JWT and return current username |
+| `POST` | `/api/logout` | Close the user's TCP connection |
+| `POST` | `/api/messages` | Send a HMAC-protected message |
+| `GET` | `/api/info` | Basic client service metadata |
 
-## Security scope
+### Server service
 
-Passwords are checked locally against bcrypt hashes in the client database. The TCP protocol uses a shared HMAC key to protect message integrity and verify that the sender possesses the key, but it does not encrypt message contents or provide per-user identity at the TCP layer. Protect the key-store directory and ensure both services use the same key files; anyone who obtains the HMAC key can forge messages. The TCP connection is raw and unencrypted; keep it bound to localhost as configured and do not expose these development services to an untrusted network.
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | Inbox page |
+| `GET` | `/chat` | Inbox page |
+| `GET` | `/api/messages` | Read persisted message history |
+| `WebSocket` | `/ws/inbox` | Receive history and live messages |
+| `GET` | `/api/info` | Basic server service metadata |
+
+## Message flow
+
+1. The login page submits credentials to the client service.
+2. The client verifies the bcrypt password hash in `client_app.db`.
+3. The client returns a signed JWT and opens a TCP connection to the server.
+4. The chat page sends message text to `POST /api/messages` with a bearer JWT.
+5. The client creates a UUID, UTC timestamp, and HMAC-SHA-256 digest.
+6. The client writes a 4-byte length-prefixed JSON frame to TCP.
+7. The server verifies the HMAC, validates the Pydantic schema, and deduplicates by message ID.
+8. The server stores the message in `server_app.db` and broadcasts it to WebSocket inbox clients.
+9. The server acknowledges the message using its UUID.
+
+The TCP frame format is a big-endian unsigned 32-bit payload length followed by a UTF-8 JSON document. Maximum payload size is 1 MB.
+
+## Security and operational limits
+
+- HMAC protects integrity and demonstrates possession of the shared key, but it does not encrypt TCP traffic.
+- The raw TCP listener should remain bound to localhost. It does not use TLS.
+- The TCP protocol trusts a submitted sender name; it does not perform a separate per-user cryptographic handshake.
+- JWTs are stored in browser `sessionStorage`.
+- Password hashes and message data are stored locally in SQLite.
+- Key files are not encrypted at rest. The key directory must be protected.
+- This repository is a local/academic project, not a production hardened communication system.
+
+For a complete implementation-level description, architecture, protocol, cryptographic details, database models, lifecycle behavior, and maintenance guidance, see [REPOSITORY_CONTEXT.md](REPOSITORY_CONTEXT.md).
