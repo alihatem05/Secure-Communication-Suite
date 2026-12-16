@@ -20,3 +20,7 @@ frontend/dist/
 .vscode/
 
 keystore/
+
+# Authentication user data
+data/users.json
+data/.users-*.json
