@@ -17,7 +17,7 @@ function renderMessages(messages) {
     heading.className = "message-heading";
 
     const sender = document.createElement("strong");
-    sender.textContent = `${message.sender} to ${message.recipient}`;
+    sender.textContent = message.sender;
 
     const time = document.createElement("time");
     const sentAt = new Date(message.timestamp);

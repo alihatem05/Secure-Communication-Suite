@@ -11,10 +11,8 @@ from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
 
 logger = logging.getLogger(__name__)
 
-
 async def _send_error(writer: StreamWriter, code: str, detail: str):
     await send_json(writer, {"type": "error", "code": code, "detail": detail})
-
 
 async def handle_client(reader: StreamReader, writer: StreamWriter, app: FastAPI):
     try:

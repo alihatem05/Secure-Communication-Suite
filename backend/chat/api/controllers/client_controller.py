@@ -12,9 +12,7 @@ from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
 router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False)
 
-async def get_current_username(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-) -> str:
+async def get_current_username(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
     username = decode_access_token(credentials.credentials) if credentials else None
     if username is None:
         raise HTTPException(
@@ -79,9 +77,7 @@ async def get_current_user(username: str = Depends(get_current_username)):
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(
-    username: str = Depends(get_current_username),
-) -> Response:
+async def logout(username: str = Depends(get_current_username),):
     async with connections_lock:
         connection = server_connections.pop(username, None)
     if connection is not None:
@@ -106,7 +102,6 @@ async def send_message(message: MessageSubmission, username: str = Depends(get_c
         "sender": username,
         "text": message.text,
         "timestamp": timestamp.isoformat(),
-        "recipient": message.recipient,
     }
 
     try:

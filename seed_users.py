@@ -1,7 +1,5 @@
 import asyncio
-
 from sqlalchemy import select
-
 from backend.chat.models.base import ClientBase
 from backend.chat.models.user import User
 from backend.chat.services.auth.password import hash_password
@@ -9,18 +7,16 @@ from backend.config import CLIENT_DATABASE_URL
 from backend.database import init_db, make_engine_and_session
 
 SEED_USERS = (
-    ("alice", "alice-password"),
-    ("bob", "bob-password"),
+    ("ali_hatem05", "Ali Hatem", "13030555a"),
+    ("wael", "Youssef Wael" ,"12345"),
 )
 
-
-async def seed_users() -> None:
-    """Create local demo accounts in the client database."""
+async def seed_users():
     engine, session_factory = make_engine_and_session(CLIENT_DATABASE_URL)
     try:
         await init_db(engine, ClientBase.metadata)
         async with session_factory() as session:
-            for username, password in SEED_USERS:
+            for username, name, password in SEED_USERS:
                 result = await session.execute(
                     select(User).where(User.username == username)
                 )
@@ -28,7 +24,7 @@ async def seed_users() -> None:
                     session.add(
                         User(
                             username=username,
-                            display_name=username.title(),
+                            display_name=name,
                             password_hash=hash_password(password),
                         )
                     )

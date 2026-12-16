@@ -1,5 +1,4 @@
 const messageInput = document.querySelector("#message-text");
-const recipientInput = document.querySelector("#message-recipient");
 const deliveryStatus = document.querySelector("#delivery-status");
 const sendButton = document.querySelector("#send-button");
 const messageForm = document.querySelector("#message-form");
@@ -20,9 +19,8 @@ function redirectToLogin() {
 messageForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = messageInput.value.trim();
-  const recipient = recipientInput.value.trim();
-  if (!text || !recipient) {
-    deliveryStatus.textContent = "Enter a recipient and message.";
+  if (!text) {
+    deliveryStatus.textContent = "Enter a message.";
     return;
   }
 
@@ -35,7 +33,7 @@ messageForm.addEventListener("submit", async (event) => {
         "Content-Type": "application/json",
         ...getAuthHeaders(),
       },
-      body: JSON.stringify({ text, recipient }),
+      body: JSON.stringify({ text }),
     });
     if (response.status === 401) {
       redirectToLogin();
@@ -46,7 +44,7 @@ messageForm.addEventListener("submit", async (event) => {
       throw new Error(error.detail || `Server returned ${response.status}`);
     }
     messageInput.value = "";
-    deliveryStatus.textContent = `Message sent to ${recipient}.`;
+    deliveryStatus.textContent = "Message sent to the server.";
   } catch (error) {
     deliveryStatus.textContent = `Message could not be sent: ${error.message}`;
   } finally {

@@ -3,11 +3,9 @@ import json
 import struct
 from typing import Any
 
-
 async def send_frame(writer: asyncio.StreamWriter, data: bytes):
     writer.write(struct.pack(">I", len(data)) + data)
     await writer.drain()
-
 
 async def recv_frame(reader: asyncio.StreamReader, max_size: int = 1_000_000) -> bytes:
     try:

@@ -25,7 +25,7 @@ The client validates browser logins against users stored in `client_app.db`. Aft
 - Client login returns a local JWT; the client API validates it before forwarding messages.
 - One long-lived TCP connection per logged-in username, with one reconnect attempt if the connection fails.
 - Length-prefixed UTF-8 JSON frames over raw TCP.
-- Message sender, recipient and content validation by the server.
+- Message sender and content validation by the server.
 - Persistent server message history plus live WebSocket inbox updates.
 - Client-side user storage, with a seed script for local `alice` and `bob` accounts.
 
@@ -129,14 +129,14 @@ Start the client in another terminal:
 python -m uvicorn backend.chat.client:app --host 127.0.0.1 --port 8001
 ```
 
-Open <http://127.0.0.1:8001/> to log in and send a message. The server inbox is at <http://127.0.0.1:8000/>. The client page defaults the recipient to `bob`.
+Open <http://127.0.0.1:8001/> to log in and send a message. The server inbox is at <http://127.0.0.1:8000/>.
 
 ## Message protocol
 
 The client checks the username and password against its own database, then opens a TCP connection without an authentication handshake. It sends messages in this format:
 
 ```json
-{"type":"message","id":"<uuid>","sender":"alice","text":"Hello","timestamp":"<ISO timestamp>","recipient":"bob"}
+{"type":"message","id":"<uuid>","sender":"alice","text":"Hello","timestamp":"<ISO timestamp>"}
 ```
 
 The server validates the message, stores it in `server_app.db`, broadcasts it to connected `/ws/inbox` clients, and replies with `{"type":"ack","id":"<uuid>"}`. The server also exposes `GET /api/messages` for persisted history.

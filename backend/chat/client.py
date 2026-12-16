@@ -11,7 +11,6 @@ from backend.database import init_db, make_engine_and_session
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialize the local users database and close TCP sessions at shutdown."""
     engine, session_factory = make_engine_and_session(CLIENT_DATABASE_URL)
     app.state.session_factory = session_factory
     try:
@@ -27,13 +26,13 @@ app.mount("/static/login", StaticFiles(directory=LOGIN_PAGE_DIR), name="login-st
 app.mount("/static/client", StaticFiles(directory=CLIENT_PAGE_DIR), name="client-static")
 
 @app.get("/", include_in_schema=False)
-async def login_page() -> FileResponse:
+async def login_page():
     return FileResponse(LOGIN_PAGE_DIR / "index.html")
 
 @app.get("/chat", include_in_schema=False)
-async def chat_page() -> FileResponse:
+async def chat_page():
     return FileResponse(CLIENT_PAGE_DIR / "index.html")
 
 @app.get("/api/info")
-async def get_info() -> dict[str, str]:
+async def get_info():
     return {"name": "Client", "role": "client", "server_url": SERVER_URL}

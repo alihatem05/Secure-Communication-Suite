@@ -37,10 +37,11 @@ app.include_router(chat_router)
 app.mount("/static/server", StaticFiles(directory=SERVER_PAGE_DIR), name="server-static")
 
 @app.get("/", include_in_schema=False)
+
 @app.get("/chat", include_in_schema=False)
 async def inbox_page() -> FileResponse:
     return FileResponse(SERVER_PAGE_DIR / "index.html")
 
 @app.get("/api/info")
-async def get_info() -> dict[str, str]:
+async def get_info():
     return {"name": "Server", "role": "server", "server_url": ""}

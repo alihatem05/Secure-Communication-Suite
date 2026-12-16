@@ -11,7 +11,6 @@ from backend.database import get_db
 router = APIRouter()
 inbox_connections: set[WebSocket] = set()
 
-
 def serialize_message(record: ChatMessageRecord) -> ChatMessage:
     timestamp = record.timestamp
     if timestamp.tzinfo is None:
@@ -19,11 +18,9 @@ def serialize_message(record: ChatMessageRecord) -> ChatMessage:
     return ChatMessage(
         id=record.id,
         sender=record.sender,
-        recipient=record.recipient,
         text=record.text,
         timestamp=timestamp,
     )
-
 
 async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
     timestamp = message.timestamp
@@ -33,7 +30,6 @@ async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
     statement = insert(ChatMessageRecord).values(
         id=message.id,
         sender=message.sender,
-        recipient=message.recipient,
         text=message.text,
         timestamp=timestamp,
     )
@@ -46,7 +42,7 @@ async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
     return serialize_message(result.scalar_one())
 
 
-async def broadcast_message(message: ChatMessage) -> None:
+async def broadcast_message(message: ChatMessage):
     event = {"type": "new_message", "message": jsonable_encoder(message)}
     for connection in tuple(inbox_connections):
         try:
