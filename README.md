@@ -1,6 +1,6 @@
 # Secure Communication Suite
 
-A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, bcrypt, JWTs, and HMAC-SHA-256 message integrity.
+A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, PBKDF2-HMAC-SHA256 password hashes, JWTs, and HMAC-SHA-256 message integrity.
 
 ## Overview
 
@@ -23,7 +23,8 @@ Client chat page -> Client HTTP API -> TCP socket (:9000) -> Server service (:80
 
 ## Features
 
-- Local username/password login with bcrypt password hashes
+- Local username/password login with PBKDF2-HMAC-SHA256 password hashes and strength checks for new seed credentials
+- Automatic migration of existing bcrypt password hashes after a successful login
 - JWT-based authorization for client HTTP endpoints
 - Persistent JWT signing and HMAC keys
 - Per-user, reconnectable TCP connections
@@ -40,7 +41,8 @@ Client chat page -> Client HTTP API -> TCP socket (:9000) -> Server service (:80
 - Uvicorn
 - SQLAlchemy async with `aiosqlite`
 - Pydantic
-- Passlib and bcrypt
+- Python's standard-library `hashlib` and `hmac` for password hashing
+- `bcrypt` for verifying and migrating existing bcrypt hashes
 - `python-jose`
 - Python `asyncio`
 - SQLite
@@ -59,10 +61,14 @@ backend/
     server_tcp.py
     api/controllers/
     crypto/
+      auth/
+        auth_service.py
+        jwt.py
+        password.py
+        policy.py
     models/
     net/
     schemas/
-    services/auth/
 frontend/
   login/
   client/
@@ -89,7 +95,6 @@ Create `backend/.env`:
 SERVER_DATABASE_URL=sqlite+aiosqlite:///./backend/server_app.db
 CLIENT_DATABASE_URL=sqlite+aiosqlite:///./backend/client_app.db
 KEY_STORE_DIR=./backend/keystore
-JWT_SECRET=replace-with-a-long-random-secret
 JWT_EXPIRY_MINUTES=60
 CLIENT_URL=http://127.0.0.1:8001
 SERVER_URL=http://127.0.0.1:8000
@@ -97,7 +102,7 @@ SERVER_TCP_HOST=127.0.0.1
 SERVER_TCP_PORT=9000
 ```
 
-Replace `JWT_SECRET` before real use. It only seeds `backend/keystore/jwt_signing.key` if that file does not already exist. The HMAC key is generated automatically.
+`JWT_SECRET` is optional. If omitted, the app generates a random JWT signing key and stores it in `backend/keystore/jwt_signing.key`; the HMAC key is generated automatically. If you provide `JWT_SECRET`, it must be at least 32 bytes and is used only when creating the key file for the first time.
 
 Seed the local demo users:
 
@@ -160,7 +165,7 @@ Open:
 ## Message flow
 
 1. The login page submits credentials to the client service.
-2. The client verifies the bcrypt password hash in `client_app.db`.
+2. The client verifies the PBKDF2-HMAC-SHA256 password hash in `client_app.db`. Existing bcrypt hashes are upgraded after a successful login.
 3. The client returns a signed JWT and opens a TCP connection to the server.
 4. The chat page sends message text to `POST /api/messages` with a bearer JWT.
 5. The client creates a UUID, UTC timestamp, and HMAC-SHA-256 digest.

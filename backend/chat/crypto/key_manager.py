@@ -1,13 +1,10 @@
 import os
 import tempfile
 from pathlib import Path
-
 from backend.config import JWT_SECRET_BOOTSTRAP, KEY_STORE_DIR
-
 
 class KeyManagementError(Exception):
     pass
-
 
 class KeyManager:
     _KEY_SIZES = {

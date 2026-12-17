@@ -7,7 +7,7 @@ This document is an implementation-level reference for LLMs, maintainers, and de
 Secure Communication Suite is a local, two-process chat application created around a FastAPI client/server architecture. It demonstrates:
 
 - Separated client authentication and server message storage
-- bcrypt password verification
+- PBKDF2-HMAC-SHA256 password hashing and legacy bcrypt migration
 - JWT authorization
 - Persistent application keys
 - HMAC-SHA-256 message integrity
@@ -89,7 +89,12 @@ The client and server are separate FastAPI applications and normally run in sepa
 |       |   `-- chat_controller.py
 |       |-- crypto/
 |       |   |-- key_manager.py
-|       |   `-- hashing.py
+|       |   |-- hashing.py
+|       |   `-- auth/
+|       |       |-- auth_service.py
+|       |       |-- jwt.py
+|       |       |-- password.py
+|       |       `-- policy.py
 |       |-- models/
 |       |   |-- base.py
 |       |   |-- user.py
@@ -99,10 +104,6 @@ The client and server are separate FastAPI applications and normally run in sepa
 |       |-- schemas/
 |       |   |-- auth.py
 |       |   `-- chat.py
-|       `-- services/auth/
-|           |-- auth_service.py
-|           |-- jwt.py
-|           `-- password.py
 `-- frontend/
     |-- login/
     |   |-- index.html
@@ -150,8 +151,7 @@ Relative SQLite URLs are resolved relative to the process working directory. Run
 - `sqlalchemy[asyncio]>=2.0`
 - `aiosqlite>=0.20`
 - `python-jose[cryptography]>=3.3`
-- `passlib[bcrypt]>=1.7.4`
-- `bcrypt>=4.0,<4.1`
+- `bcrypt>=4.0`
 - `python-dotenv>=1.0`
 - `httpx>=0.27`
 - `pytest>=8.0`
@@ -205,15 +205,15 @@ The repository has no migration framework. Schema changes are not migrated; `cre
 
 | Username | Display name | Seed password |
 | --- | --- | --- |
-| `ali_hatem05` | Ali Hatem | `13030555a` |
-| `wael` | Youssef Wael | `12345` |
+| `ali_hatem05` | Ali Hatem | `Cedar!River-73#Maple` |
+| `wael` | Youssef Wael | `Orbit$Copper8!Mango` |
 
-The script does not update existing password hashes or display names. It only adds a username if that username is absent.
+The script does not update existing password hashes or display names. It only adds a username if that username is absent. New seed passwords are checked against the policy in `backend/chat/crypto/auth/policy.py`.
 
-Password hashes are created with the passlib bcrypt context:
+New password hashes use PBKDF2-HMAC-SHA256:
 
 ```python
-CryptContext(schemes=["bcrypt"])
+hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
 ```
 
 Seed credentials are development data and should not be deployed as-is.
@@ -254,13 +254,13 @@ Key files contain raw binary material and are not encrypted at rest. `KEY_STORE_
 
 ## 9. Password authentication
 
-`password.py` provides hashing and verification using passlib.
+`backend/chat/crypto/auth/password.py` provides PBKDF2-HMAC-SHA256 hashing and verification. `policy.py` checks length, common-password, character-diversity, and username rules for newly seeded passwords. Existing bcrypt hashes are checked during login and replaced with PBKDF2 hashes after successful verification.
 
 `auth_service.authenticate_user`:
 
 1. Runs `SELECT` for the exact username.
 2. Returns `None` for no matching user.
-3. Runs passlib bcrypt verification.
+3. Verifies the PBKDF2-HMAC-SHA256 hash, or upgrades a valid legacy bcrypt hash.
 4. Returns the `User` ORM object for success.
 
 The login request strips surrounding whitespace from the submitted username. Password whitespace is preserved.
@@ -273,7 +273,7 @@ Pydantic constraints:
 
 ## 10. JWT authorization
 
-`backend/chat/services/auth/jwt.py` creates HS256 JWTs with:
+`backend/chat/crypto/auth/jwt.py` creates HS256 JWTs with:
 
 - `sub`: username
 - `exp`: current UTC time plus `JWT_EXPIRY_MINUTES`
@@ -648,7 +648,7 @@ WebSocket failures remove only the failed connection from the broadcast set.
 
 ### Positive properties
 
-- Password hashes are bcrypt-based.
+- Password hashes use PBKDF2-HMAC-SHA256; bcrypt remains for migrating existing password hashes.
 - JWT signatures use a persistent HS256 key.
 - HMAC verification uses constant-time comparison.
 - TCP payload size is bounded.
@@ -737,7 +737,8 @@ Set `SERVER_DATABASE_URL` or `CLIENT_DATABASE_URL` in `backend/.env`. Use the `s
 
 - Key generation and validation
 - JWT expiry and key rotation
-- bcrypt authentication
+- PBKDF2-HMAC-SHA256 hashing and password-policy enforcement
+- Legacy bcrypt hash migration on successful login
 - Canonical HMAC calculation
 - HMAC tampering
 - Frame size limits

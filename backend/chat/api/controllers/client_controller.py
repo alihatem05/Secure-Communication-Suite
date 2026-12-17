@@ -6,8 +6,8 @@ from backend.chat.client_tcp import ServerConnection, connections_lock, server_c
 from backend.chat.crypto.hashing import message_digest
 from backend.chat.schemas.auth import LoginRequest, TokenResponse
 from backend.chat.schemas.chat import MessageSubmission
-from backend.chat.services.auth.auth_service import authenticate_user
-from backend.chat.services.auth.jwt import create_access_token, decode_access_token
+from backend.chat.crypto.auth.auth_service import authenticate_user
+from backend.chat.crypto.auth.jwt import create_access_token, decode_access_token
 from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
 
 router = APIRouter()
