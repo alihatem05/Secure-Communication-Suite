@@ -1,14 +1,16 @@
 import asyncio
 from asyncio import StreamReader, StreamWriter
 from typing import Any
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from backend.chat.net.framing import recv_json, send_json
 
 TIMEOUT = 10.0
 
 class ServerConnection:
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, public_key: RSAPublicKey):
         self.host = host
         self.port = port
+        self.public_key = public_key
         self.reader: StreamReader | None = None
         self.writer: StreamWriter | None = None
         self.username: str | None = None

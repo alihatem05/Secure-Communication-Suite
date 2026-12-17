@@ -9,14 +9,26 @@ Secure Communication Suite is a local, two-process chat application created arou
 - Separated client authentication and server message storage
 - PBKDF2-HMAC-SHA256 password hashing and legacy bcrypt migration
 - JWT authorization
-- Persistent application keys
-- HMAC-SHA-256 message integrity
+- Persistent JWT, HMAC, and RSA keys
+- AES-256-GCM message encryption and authenticated decryption
+- RSA-3072 OAEP/SHA-256 wrapping of per-message AES keys
+- HMAC-SHA-256 integrity verification of encrypted message envelopes
+- Server public-key distribution for client-side key wrapping
 - Length-framed raw TCP messaging
 - SQLite persistence
 - Live WebSocket delivery
 - Static browser frontends
 
-The repository does not implement end-to-end encryption, public-key exchange, mutual TLS, passwordless authentication, multi-device synchronization, user registration, channel authorization, replay protection, or production secrets management.
+The client encrypts each message for the server before TCP transmission, but the server decrypts it before storage and WebSocket broadcast. This is application-level encryption on the client-service-to-server path, not end-to-end encryption. The repository does not implement mutual TLS, passwordless authentication, multi-device synchronization, user registration, channel authorization, replay protection, or production secrets management.
+
+Implemented security modules:
+
+- Block cipher: AES-256-GCM encrypts each message and authenticates its metadata.
+- Public-key cryptosystem: RSA-3072 OAEP/SHA-256 wraps the per-message AES key.
+- Hashing and integrity: HMAC-SHA-256 authenticates encrypted envelopes; PBKDF2-HMAC-SHA-256 derives password hashes.
+- Key management: JWT/HMAC secrets and the server RSA private key are persisted in the configured key store; the server public key is published for key wrapping.
+- Authentication: username/password login and JWT-protected client HTTP routes.
+- Internet services security: encrypted messages flow over the client-to-server TCP service; HTTP and WebSocket security still require TLS and WebSocket authorization for deployments beyond the local demo.
 
 The included `CSE461 Project Specification.pdf` is the project specification document. Source code, configuration, and behavior in this repository should take precedence if the specification and implementation differ.
 
@@ -43,7 +55,8 @@ The included `CSE461 Project Specification.pdf` is the project specification doc
 | browser          |       WebSocket         | client_tcp.py      |
 +--------+---------+                         +---------+----------+
          |                                             |
-         | live history and updates                    | length-framed JSON
+         | live history and updates                    | length-framed encrypted
+         |                                             | AES-GCM/RSA JSON envelope
          v                                             v
 +--------------------+                         +--------------------+
 | Server FastAPI     | <---------------------- | Raw TCP listener   |
@@ -53,11 +66,11 @@ The included `CSE461 Project Specification.pdf` is the project specification doc
           v                                            v
 +--------------------+                         +--------------------+
 | server_app.db      |                         | Shared HMAC key    |
-| chat_messages      |                         | integrity check    |
+| chat_messages      |                         | HMAC integrity     |
 +--------------------+                         +--------------------+
 ```
 
-The client and server are separate FastAPI applications and normally run in separate Uvicorn processes. They share only the key-store directory and configured TCP/HMAC settings. The client database and server database are intentionally separate.
+At login, the client service fetches the server's RSA public key from `GET /api/crypto/public-key` and retains it on the user's `ServerConnection`. The client encrypts messages using that key and a new AES key per message. The server alone loads the matching RSA private key. The client and server are separate FastAPI applications and normally run in separate Uvicorn processes. They must share the key-store directory (for the HMAC and JWT key material) and configured TCP settings. The client database and server database are intentionally separate.
 
 ## 3. Repository structure
 
@@ -77,7 +90,8 @@ The client and server are separate FastAPI applications and normally run in sepa
 |   |-- requirements.txt         Python dependencies
 |   |-- keystore/
 |   |   |-- jwt_signing.key      Persistent JWT signing key
-|   |   `-- message_hmac.key     Persistent shared HMAC key
+|   |   |-- message_hmac.key     Persistent shared HMAC key
+|   |   `-- server_rsa_private.pem Persistent server RSA private key
 |   |-- venv/                    Optional local virtual environment; not source
 |   `-- chat/
 |       |-- client.py            Client FastAPI app and lifespan
@@ -90,6 +104,9 @@ The client and server are separate FastAPI applications and normally run in sepa
 |       |-- crypto/
 |       |   |-- key_manager.py
 |       |   |-- hashing.py
+|       |   |-- aes.py           AES-256-GCM primitives
+|       |   |-- rsa.py           RSA key serialization and OAEP
+|       |   |-- envelope.py      Hybrid message encryption/decryption
 |       |   `-- auth/
 |       |       |-- auth_service.py
 |       |       |-- jwt.py
@@ -119,7 +136,7 @@ The client and server are separate FastAPI applications and normally run in sepa
         `-- styles.css
 ```
 
-Directories and files matching the Python virtual environment, SQLite databases, and key-store directory are ignored by Git. `backend/app.db` is not selected by the current database configuration.
+Directories and files matching the Python virtual environment, SQLite databases, and key-store directory are ignored by Git. The RSA private key is runtime-generated within the ignored key-store directory. `backend/app.db` is not selected by the current database configuration.
 
 ## 4. Configuration
 
@@ -129,11 +146,11 @@ Directories and files matching the Python virtual environment, SQLite databases,
 | --- | --- | --- |
 | `SERVER_DATABASE_URL` | `sqlite+aiosqlite:///./backend/server_app.db` | Server SQLAlchemy async URL |
 | `CLIENT_DATABASE_URL` | `sqlite+aiosqlite:///./backend/client_app.db` | Client SQLAlchemy async URL |
-| `KEY_STORE_DIR` | `backend/keystore` resolved to an absolute path | JWT/HMAC key storage |
+| `KEY_STORE_DIR` | `backend/keystore` resolved to an absolute path | JWT, HMAC, and server RSA key storage |
 | `JWT_SECRET` | none | Bootstrap value for a new JWT key |
 | `JWT_EXPIRY_MINUTES` | no code default | JWT expiration duration |
 | `CLIENT_URL` | no code default | Allowed CORS origin |
-| `SERVER_URL` | no code default | Client frontend service metadata |
+| `SERVER_URL` | no code default | Client metadata and server public-key retrieval |
 | `SERVER_TCP_HOST` | `127.0.0.1` | TCP listener and client destination |
 | `SERVER_TCP_PORT` | `9000` | TCP listener and client destination |
 | `ALGORITHM` | `HS256` | JWT signing algorithm |
@@ -151,6 +168,7 @@ Relative SQLite URLs are resolved relative to the process working directory. Run
 - `sqlalchemy[asyncio]>=2.0`
 - `aiosqlite>=0.20`
 - `python-jose[cryptography]>=3.3`
+- `cryptography>=42.0`
 - `bcrypt>=4.0`
 - `python-dotenv>=1.0`
 - `httpx>=0.27`
@@ -205,8 +223,8 @@ The repository has no migration framework. Schema changes are not migrated; `cre
 
 | Username | Display name | Seed password |
 | --- | --- | --- |
-| `ali_hatem05` | Ali Hatem | `Cedar!River-73#Maple` |
-| `wael` | Youssef Wael | `Orbit$Copper8!Mango` |
+| `ali_hatem05` | Ali Hatem | `13030555a` |
+| `wael` | Youssef Wael | `12345` |
 
 The script does not update existing password hashes or display names. It only adds a username if that username is absent. New seed passwords are checked against the policy in `backend/chat/crypto/auth/policy.py`.
 
@@ -229,6 +247,8 @@ Supported key names:
 | `jwt_signing` | `jwt_signing.key` | at least 32 bytes |
 | `message_hmac` | `message_hmac.key` | exactly 32 bytes |
 
+The key manager also stores the server RSA private key in `server_rsa_private.pem`. It is an RSA-3072 key serialized as an unencrypted PKCS#8 PEM file. The public half is serialized as SubjectPublicKeyInfo PEM for publication; the private half is never returned by the API.
+
 Behavior:
 
 1. Create the storage directory if missing.
@@ -248,9 +268,9 @@ JWT bootstrap behavior:
 
 HMAC behavior always generates random key material with `os.urandom(32)` if no HMAC file exists.
 
-Both the client and server call `create_application_key_manager()` during lifespan startup and use the same configured directory.
+Both client and server call `create_application_key_manager()` during lifespan startup and use the same configured directory. The server lifespan additionally calls `get_or_create_rsa_private_key()` before starting the TCP listener. The client does not load or store the server private key; it fetches and parses the public key when a user logs in.
 
-Key files contain raw binary material and are not encrypted at rest. `KEY_STORE_DIR` should not be committed or exposed. The key-store directory should be backed up consistently with issued JWTs and HMAC deployment assumptions.
+The JWT and HMAC files contain raw binary material; the RSA private key is PEM. None is encrypted at rest. `KEY_STORE_DIR` should not be committed or exposed. The key-store directory should be backed up consistently with issued JWTs and HMAC deployment assumptions. The server RSA key must remain stable while clients hold connections initialized with its public key.
 
 ## 9. Password authentication
 
@@ -304,7 +324,7 @@ The JWT is local to the client HTTP service; it is not sent to the TCP server. `
 Startup lifespan:
 
 1. Create the client SQLAlchemy engine/session factory.
-2. Create/load keys.
+2. Create/load the JWT and HMAC keys.
 3. Create missing client database tables.
 4. Yield application availability.
 5. Close all active TCP connections.
@@ -332,6 +352,8 @@ connections_lock: asyncio.Lock
 ```
 
 Each login username maps to one `ServerConnection`. The TCP timeout is 10 seconds.
+
+At login, `client_controller.login` fetches `SERVER_URL/api/crypto/public-key` with a 5-second HTTP timeout, parses the returned public-key PEM as RSA, then creates the connection with that public key. An unavailable or malformed key returns HTTP 503. The public key is held by the connection and used for every message sent through it, including after a TCP reconnect.
 
 `ServerConnection.connect(username)`:
 
@@ -375,32 +397,33 @@ N bytes of UTF-8 JSON
 
 `recv_json` parses UTF-8 JSON with `json.loads`. JSON decoding exceptions and invalid types may propagate to the TCP handler.
 
-There is no stream session nonce, sequence number, timestamp authorization, or per-frame encryption.
+There is no stream session nonce, sequence number, or timestamp authorization. Message payloads use an encrypted application-level envelope, but TCP connection setup and frame headers are not protected by TLS.
 
 ## 14. TCP message payload
 
-The client builds:
+The client sends this encrypted envelope over TCP:
 
 ```json
 {
   "type": "message",
   "id": "<uuid4>",
   "sender": "<authenticated HTTP username>",
-  "text": "<1-2000 character text>",
   "timestamp": "<UTC ISO 8601>",
+  "encrypted_key": "<base64 RSA-OAEP wrapped AES key>",
+  "nonce": "<base64 12-byte AES-GCM nonce>",
+  "ciphertext": "<base64 ciphertext and GCM tag>",
   "digest": "<64 hex characters>"
 }
 ```
 
-The timestamp is generated from `datetime.now(timezone.utc).isoformat()`.
+The original plaintext is not included in the TCP envelope. It is encrypted as UTF-8 bytes with AES-256-GCM using a fresh random 32-byte AES key and a fresh 12-byte nonce per message. The GCM tag is appended to the ciphertext by the library. The per-message AES key is encrypted with the server's RSA-3072 public key using RSA-OAEP with SHA-256 for both OAEP and MGF1.
 
-The digest canonicalizes only these fields, in this exact order:
+The timestamp is generated from `datetime.now(timezone.utc).isoformat()`. AES-GCM associated data authenticates these metadata fields, in this exact order:
 
 ```text
 type
 id
 sender
-text
 timestamp
 ```
 
@@ -410,29 +433,35 @@ Canonical representation:
 json.dumps(values, ensure_ascii=False, separators=(",", ":"))
 ```
 
-The UTF-8 bytes are passed to HMAC-SHA-256. The result is lowercase hexadecimal.
+The UTF-8 encoded canonical metadata is provided to AES-GCM as associated data. It is not encrypted, but changing it causes GCM authentication to fail.
 
-Example conceptual digest input:
+The envelope HMAC separately canonicalizes these fields in this exact order:
 
 ```text
-["message","<id>","alice","Hello","<timestamp>"]
+type
+id
+sender
+timestamp
+encrypted_key
+nonce
+ciphertext
 ```
 
-The final `digest` field is not included in digest calculation.
+The canonical values use compact JSON (`ensure_ascii=False`, `separators=(",", ":")`), are UTF-8 encoded, and are authenticated with the shared HMAC-SHA-256 key. The lowercase hexadecimal digest is not included in its own input.
 
 ## 15. HMAC verification
 
 `backend/chat/crypto/hashing.py`:
 
-- Requires all five canonical fields to exist as strings.
+- `envelope_digest` requires all seven encrypted-envelope canonical fields to exist as strings.
 - Converts the received digest from hexadecimal.
 - Requires exactly 64 hexadecimal characters.
 - Uses `hmac.compare_digest` to reduce timing differences.
 - Returns `False` on invalid field types or malformed digest data.
 
-HMAC proves that a payload was created by someone with the shared key and detects modifications to the canonical fields. It does not prove the `sender` identity and does not hide the payload.
+The server checks the HMAC before parsing/decrypting the envelope. It then RSA-decrypts the wrapped AES key and uses AES-GCM to authenticate and decrypt the message. HMAC detects modifications and demonstrates possession of the shared HMAC key; it does not prove the `sender` identity. AES-GCM also authenticates the ciphertext and associated metadata.
 
-Any process with the HMAC key can create a valid message and choose any sender name.
+Any process with the shared HMAC key can create a valid envelope and choose any sender name. The older `message_digest` and `verify_message_digest` helpers remain in `hashing.py`, but the live TCP path uses `envelope_digest` and `verify_envelope_digest`.
 
 ## 16. Server TCP handling
 
@@ -444,20 +473,22 @@ For each connection:
 2. Read `type`.
 3. If `logout`, close the connection.
 4. If not `message`, return `invalid_event`.
-5. Verify HMAC.
-6. Validate with `IncomingMessage`.
-7. Convert into `ChatMessage`.
-8. Insert into SQLite with duplicate-ID protection.
-9. Broadcast the stored message.
-10. Return `{"type":"ack","id":"<id>"}`.
+5. Verify the shared HMAC over the encrypted envelope.
+6. Validate envelope fields with `EncryptedMessage`.
+7. RSA-decrypt the per-message AES key and AES-GCM authenticate/decrypt the text and metadata.
+8. Validate the decrypted values with `IncomingMessage`.
+9. Convert into `ChatMessage`.
+10. Insert into SQLite with duplicate-ID protection.
+11. Broadcast the stored plaintext message.
+12. Return `{"type":"ack","id":"<id>"}`.
 
 Server error responses:
 
 | Code | Meaning |
 | --- | --- |
 | `invalid_event` | Event type is missing or unsupported |
-| `integrity_failed` | HMAC verification failed |
-| `invalid_message` | Pydantic validation failed |
+| `integrity_failed` | HMAC verification or authenticated decryption failed |
+| `invalid_message` | Encrypted envelope Pydantic validation failed |
 | `storage_failed` | SQLAlchemy storage failure |
 
 SQLite integrity errors are treated as successful acknowledgement because `on_conflict_do_nothing` makes duplicate UUIDs idempotent.
@@ -521,9 +552,9 @@ The WebSocket has no authentication. It is publicly readable by any browser that
 - `text`: string, 1-2000 characters
 - `timestamp`: datetime
 
-`IncomingMessage` has the same stored message fields but does not include the digest.
+`IncomingMessage` has the same stored message fields but does not include an integrity tag.
 
-Pydantic validation occurs after HMAC verification. HMAC covers all fields including sender and timestamp, but no UUID format or timestamp freshness is imposed.
+`EncryptedMessage` contains `id`, `sender`, `timestamp`, `encrypted_key`, `nonce`, and `ciphertext`; it contains no plaintext `text` field. The transport schema permits bounded base64 strings; HMAC verification and Pydantic validation occur before cryptographic decoding/decryption. `IncomingMessage` is built only after successful AES-GCM authentication/decryption and then subjected to the existing text length validation.
 
 ## 19. HTTP routes
 
@@ -534,13 +565,13 @@ Pydantic validation occurs after HMAC verification. HMAC covers all fields inclu
 | `POST /api/login` | None | Reads `users` | Creates/replaces TCP connection |
 | `GET /api/me` | Bearer JWT | None | Requires in-memory connection |
 | `POST /api/logout` | Bearer JWT | None | Sends TCP logout and closes connection |
-| `POST /api/messages` | Bearer JWT | None | Generates HMAC and sends to TCP server |
+| `POST /api/messages` | Bearer JWT | None | Encrypts message, wraps AES key, generates envelope HMAC, and sends to TCP server |
 | `GET /api/info` | None | None | Returns static service metadata |
 
 Login HTTP status behavior:
 
 - `401`: invalid credentials
-- `503`: TCP server unavailable
+- `503`: TCP server or public encryption key unavailable/invalid
 
 Logout uses HTTP `204`.
 
@@ -551,9 +582,12 @@ Protected routes validate both the JWT and the current in-memory TCP connection 
 | Route | Function |
 | --- | --- |
 | `GET /api/messages` | Returns messages ordered by timestamp and ID |
+| `GET /api/crypto/public-key` | Returns the RSA-OAEP-SHA256 algorithm label and server public-key PEM |
 | `GET /api/info` | Returns basic server metadata |
 | `WebSocket /ws/inbox` | Sends history and live updates |
 | `GET /` and `/chat` | Serve the static inbox |
+
+The public-key route is unauthenticated and publishes only the public key. It is not a trusted key-authentication mechanism on its own; use HTTPS or a separate trusted distribution/pinning method outside the local demonstration.
 
 ## 20. Browser frontends
 
@@ -581,7 +615,7 @@ No frontend framework or build step exists.
 - Uses bearer authorization.
 - Sends logout request and clears the token.
 
-The frontend is not responsible for generating message IDs, timestamps, or HMAC digests.
+The frontend is not responsible for generating message IDs, timestamps, encrypting content, or calculating HMAC digests. Encryption, public-key retrieval, and envelope authentication take place in the client service.
 
 ### Server inbox
 
@@ -598,6 +632,9 @@ The frontend is not responsible for generating message IDs, timestamps, or HMAC 
 ```text
 Browser -> POST /api/login
        -> authenticate_user(client_app.db)
+       -> GET SERVER_URL/api/crypto/public-key
+       -> parse server RSA public key
+       -> open ServerConnection with public key
        <- access token
 Browser -> stores token in sessionStorage
 Browser -> GET /api/me
@@ -608,11 +645,17 @@ Browser -> POST /api/messages + bearer token
        -> decode JWT
        -> lookup ServerConnection
        -> create id/timestamp
-       -> HMAC canonical JSON
-       -> send length-prefixed JSON over TCP
+       -> generate per-message AES-256 key and nonce
+       -> AES-GCM encrypt text; authenticate metadata as associated data
+       -> RSA-OAEP/SHA-256 wrap AES key
+       -> HMAC canonical encrypted envelope
+       -> send encrypted length-prefixed JSON over TCP
 
 Server TCP -> read frame
-           -> verify shared HMAC
+           -> verify shared envelope HMAC
+           -> validate EncryptedMessage
+           -> RSA-OAEP decrypt AES key
+           -> AES-GCM authenticate and decrypt message
            -> validate IncomingMessage
            -> SQL insert
            -> broadcast WebSocket event
@@ -621,7 +664,7 @@ Server TCP -> read frame
 Browser inbox -> receives history or new_message
 ```
 
-The browser never sends the password after login and never sends a direct JWT over TCP.
+The browser never sends the password after login and never sends a direct JWT over TCP. Plaintext is sent from the browser to the client HTTP service and is therefore only protected by HTTPS if TLS is configured; the encrypted envelope is used from the client service to the server TCP listener.
 
 ## 22. Shutdown and failure behavior
 
@@ -650,9 +693,11 @@ WebSocket failures remove only the failed connection from the broadcast set.
 
 - Password hashes use PBKDF2-HMAC-SHA256; bcrypt remains for migrating existing password hashes.
 - JWT signatures use a persistent HS256 key.
-- HMAC verification uses constant-time comparison.
+- Each TCP message uses a fresh AES-256 key and AES-GCM authentication.
+- AES keys are wrapped using RSA-3072 OAEP/SHA-256; only the server loads the corresponding private key.
+- HMAC verification uses constant-time comparison over canonical encrypted-envelope fields.
 - TCP payload size is bounded.
-- HMAC key and JWT key files are persistent and generated securely.
+- HMAC, JWT, and RSA key files are persistent and generated securely.
 - Message IDs provide SQLite deduplication.
 - JWT and HMAC keys are not hard-coded in application logic.
 - CORS on the server restricts browser origins to `CLIENT_URL`.
@@ -660,19 +705,20 @@ WebSocket failures remove only the failed connection from the broadcast set.
 ### Missing or weak properties
 
 - No TLS for HTTP, TCP, or WebSocket in local configuration.
-- TCP messages are readable by local network or host attackers if the listener is exposed.
+- Browser-to-client HTTP traffic and server public-key retrieval are not protected by TLS in local configuration. The TCP message envelope protects message contents in transit between the client service and server, but TCP frame metadata and connection setup are not protected by TLS.
+- The public RSA key endpoint does not itself authenticate the key. Without HTTPS or another trusted key-pinning channel, an active network attacker could substitute a key and read/modify messages.
 - No per-user TCP authentication.
 - Sender names are accepted from the client payload rather than an authenticated TCP session.
-- No end-to-end encryption.
+- No end-to-end encryption: the server decrypts messages before database storage and inbox broadcasting.
 - No replay protection or sequence numbers.
-- No signed identity or public-key infrastructure.
-- HMAC keys held by both services imply shared trust, not a key exchange.
+- No certificate authority or signed server-key identity.
+- The shared HMAC key must be securely provisioned to both services; RSA public-key distribution does not replace this shared integrity key.
 - JWT secret rotation may invalidate existing tokens.
 - HMAC key rotation invalidates in-flight/externally replayed messages.
 - Browser session token theft gives protected HTTP API access until expiry.
 - WebSocket inbox has no authentication.
-- SQLite stores messages and password hashes locally as plain database data.
-- Key files are plain files, and JWT/HMAC key files are not password-protected.
+- SQLite stores decrypted messages and password hashes locally as plain database data.
+- Key files are plain files, and JWT/HMAC/RSA key files are not password-protected.
 - No rate limiting or brute-force protection.
 - No CSRF design; bearer sessionStorage and same-origin fetches reduce some browser attack classes but do not replace production security controls.
 - No audit log, account lockout, key rotation API, or secure secret provisioning.
@@ -723,6 +769,10 @@ Stop the client/server processes, preserve or remove the old database state as n
 
 Stop both processes, replace or delete `backend/keystore/message_hmac.key`, then restart both processes. Both services must read the same key file.
 
+### Rotate server RSA key
+
+Stop the server and log out/reconnect all clients after rotation so they retrieve the new public key. Back up or replace `backend/keystore/server_rsa_private.pem` only as part of a planned rotation; messages already stored are plaintext and do not depend on this key. An RSA key rotation does not rotate the shared HMAC key.
+
 ### Change ports
 
 Update `SERVER_TCP_PORT` and `SERVER_URL`/FastAPI launch arguments consistently. Uvicorn HTTP ports and the TCP port are independent.
@@ -733,13 +783,16 @@ Set `SERVER_DATABASE_URL` or `CLIENT_DATABASE_URL` in `backend/.env`. Use the `s
 
 ## 26. Testing status
 
-`backend/requirements.txt` includes pytest, but the repository snapshot does not contain a maintained test suite. `.pytest_cache` may exist locally and is ignored. Key and protocol behavior should be covered by tests before refactoring, especially:
+`backend/requirements.txt` includes pytest, but the repository currently has no maintained automated test suite. `.pytest_cache` may exist locally and is ignored. Key and protocol behavior should be covered by tests before refactoring, especially:
 
 - Key generation and validation
+- AES-GCM encrypt/decrypt round trips and ciphertext/metadata tampering
+- RSA-OAEP key wrapping, public-key distribution, and private-key persistence
+- Encrypted-envelope HMAC canonicalization and tampering
 - JWT expiry and key rotation
 - PBKDF2-HMAC-SHA256 hashing and password-policy enforcement
 - Legacy bcrypt hash migration on successful login
-- Canonical HMAC calculation
+- Canonical HMAC calculation for encrypted envelopes
 - HMAC tampering
 - Frame size limits
 - Partial/incomplete frames
@@ -757,6 +810,8 @@ Set `SERVER_DATABASE_URL` or `CLIENT_DATABASE_URL` in `backend/.env`. Use the `s
 - The server's `broadcast_message` waits on WebSocket sends; slow or stalled WebSockets can delay TCP acknowledgement processing.
 - WebSocket broadcasts are process-local and are not shared across multiple server processes.
 - The TCP connection map is process-local and is not shared across multiple client process instances.
+- A `ServerConnection` retains the RSA public key retrieved at login; reconnecting its TCP stream does not automatically re-fetch the key. Clients must reconnect after a server RSA key rotation.
+- The server decrypts each accepted envelope before inserting it into SQLite or broadcasting it; confidentiality is not preserved at rest or at the server inbox.
 - SQLite's in-process async operations are suitable for the local demo but not horizontal scaling.
 - The included key files and database files are runtime artifacts and should not be copied between installations unless deliberate key/state migration is intended.
 
@@ -770,9 +825,9 @@ When changing authentication:
 
 When changing message transport:
 
-- Update both `client_tcp.py`, `server_tcp.py`, `framing.py`, and `hashing.py`.
-- Preserve frame framing and canonical field order or change both ends atomically.
-- Keep Pydantic schema limits and server validation aligned with HTTP limits.
+- Update the client controller/envelope, `client_tcp.py`, `server_tcp.py`, `framing.py`, hashing, and schemas together.
+- Preserve frame framing, AES-GCM associated-data field order, envelope-HMAC field order, and envelope field encoding, or change both ends atomically.
+- Keep Pydantic schema limits and server validation aligned with HTTP text limits and the encryption envelope sizes.
 
 When changing message models:
 
@@ -783,7 +838,8 @@ When changing key management:
 
 - Ensure both processes share the final key-store location.
 - Preserve exact HMAC size validation and minimum JWT key validation.
-- Document key rotation because existing signed JWTs and HMAC payload assumptions change.
+- Protect the server RSA private key and distribute only its public key to the client service.
+- Document key rotation because existing JWTs, HMAC verification, and connected clients' cached public keys may be affected.
 
 When hardening the system:
 
@@ -791,6 +847,7 @@ When hardening the system:
 - Replace shared HMAC-only TCP trust with a real session handshake.
 - Add replay/sequence protection.
 - Add per-user authorization and server-side account binding.
-- Encrypt message storage or implement end-to-end encryption intentionally, without implying that HMAC alone provides confidentiality.
+- Encrypt message storage or implement end-to-end encryption intentionally; the current server decrypts before storage and broadcast.
+- Authenticate the server public key with HTTPS, pinning, or a trusted certificate mechanism.
 - Replace static demo credentials and plaintext seed passwords.
 - Implement a secret-management and migration strategy.

@@ -1,20 +1,29 @@
 from datetime import datetime, timezone
 from uuid import uuid4
+
+import httpx
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
 from backend.chat.client_tcp import ServerConnection, connections_lock, server_connections
-from backend.chat.crypto.hashing import message_digest
-from backend.chat.schemas.auth import LoginRequest, TokenResponse
-from backend.chat.schemas.chat import MessageSubmission
+from backend.chat.crypto.envelope import encrypt_message
+from backend.chat.crypto.hashing import envelope_digest
+from backend.chat.crypto.rsa import load_public_key
 from backend.chat.crypto.auth.auth_service import authenticate_user
 from backend.chat.crypto.auth.jwt import create_access_token, decode_access_token
-from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
+from backend.chat.schemas.auth import LoginRequest, TokenResponse
+from backend.chat.schemas.chat import MessageSubmission
+from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT, SERVER_URL
 
 router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-async def get_current_username(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
+async def get_current_username(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+):
     username = (
         decode_access_token(
             credentials.credentials,
@@ -55,7 +64,32 @@ async def login(credentials: LoginRequest, request: Request):
         request.app.state.key_manager.get_or_create_secret_key("jwt_signing"),
     )
 
-    connection = ServerConnection(SERVER_TCP_HOST, SERVER_TCP_PORT)
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(f"{SERVER_URL}/api/crypto/public-key")
+            response.raise_for_status()
+            key_data = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The server encryption key is unavailable.",
+        ) from error
+
+    public_key_pem = key_data.get("public_key") if isinstance(key_data, dict) else None
+    if not isinstance(public_key_pem, str):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The server returned an invalid encryption key.",
+        )
+    try:
+        public_key = load_public_key(public_key_pem.encode("ascii"))
+    except (UnicodeEncodeError, ValueError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The server returned an invalid encryption key.",
+        ) from error
+
+    connection = ServerConnection(SERVER_TCP_HOST, SERVER_TCP_PORT, public_key)
     try:
         await connection.connect(username)
     except ConnectionError as error:
@@ -115,13 +149,19 @@ async def send_message(
         "type": "message",
         "id": message_id,
         "sender": username,
-        "text": message.text,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    payload["digest"] = message_digest(
+    payload.update(encrypt_message(message.text, payload, connection.public_key))
+    digest = envelope_digest(
         payload,
         request.app.state.key_manager.get_or_create_secret_key("message_hmac"),
     )
+    if digest is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not authenticate the encrypted message.",
+        )
+    payload["digest"] = digest
 
     try:
         response = await connection.request(payload)

@@ -1,6 +1,14 @@
 import os
 import tempfile
 from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
+from backend.chat.crypto.rsa import (
+    generate_private_key,
+    load_private_key,
+    serialize_private_key,
+)
 from backend.config import JWT_SECRET_BOOTSTRAP, KEY_STORE_DIR
 
 class KeyManagementError(Exception):
@@ -16,6 +24,40 @@ class KeyManager:
         self.storage_dir = Path(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self._keys: dict[str, bytes] = {}
+        self._rsa_private_key: RSAPrivateKey | None = None
+
+    def get_or_create_rsa_private_key(self) -> RSAPrivateKey:
+        if self._rsa_private_key is not None:
+            return self._rsa_private_key
+
+        path = self.storage_dir / "server_rsa_private.pem"
+        if not path.exists():
+            private_key_pem = serialize_private_key(generate_private_key())
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=".server-rsa-", dir=self.storage_dir
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as key_file:
+                    key_file.write(private_key_pem)
+                    key_file.flush()
+                    os.fsync(key_file.fileno())
+                try:
+                    os.link(temporary_path, path)
+                except FileExistsError:
+                    pass
+            finally:
+                if os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+
+        try:
+            private_key = load_private_key(path.read_bytes())
+        except (OSError, ValueError) as error:
+            raise KeyManagementError(
+                "The stored server RSA key is invalid or unreadable."
+            ) from error
+
+        self._rsa_private_key = private_key
+        return private_key
 
     def get_or_create_secret_key(
         self, name: str, initial_key: bytes | None = None

@@ -18,7 +18,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.session_factory = session_factory
     tcp_server: asyncio.Server | None = None
     try:
-        app.state.key_manager = create_application_key_manager()
+        key_manager = create_application_key_manager()
+        app.state.key_manager = key_manager
+        app.state.rsa_private_key = key_manager.get_or_create_rsa_private_key()
         await init_db(engine, Base.metadata)
         tcp_server = await start_tcp_server(app)
         yield

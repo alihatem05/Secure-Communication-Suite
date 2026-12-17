@@ -3,6 +3,15 @@ import json
 from typing import Any
 
 DIGEST_FIELDS = ("type", "id", "sender", "text", "timestamp")
+ENVELOPE_DIGEST_FIELDS = (
+    "type",
+    "id",
+    "sender",
+    "timestamp",
+    "encrypted_key",
+    "nonce",
+    "ciphertext",
+)
 
 
 def hmac_sha256(key: bytes, data: bytes) -> bytes:
@@ -36,3 +45,24 @@ def verify_message_digest(event: dict[str, Any], key: bytes) -> bool:
     except ValueError:
         return False
     return verify_hmac(key, canonical, tag)
+
+
+def envelope_digest(fields: dict[str, Any], key: bytes) -> str | None:
+    values = [fields.get(name) for name in ENVELOPE_DIGEST_FIELDS]
+    if not all(isinstance(value, str) for value in values):
+        return None
+    canonical = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return hmac_sha256(key, canonical.encode("utf-8")).hex()
+
+
+def verify_envelope_digest(event: dict[str, Any], key: bytes) -> bool:
+    received = event.get("digest")
+    if not isinstance(received, str) or len(received) != 64:
+        return False
+    expected = envelope_digest(event, key)
+    if expected is None:
+        return False
+    try:
+        return hmac.compare_digest(bytes.fromhex(expected), bytes.fromhex(received))
+    except ValueError:
+        return False

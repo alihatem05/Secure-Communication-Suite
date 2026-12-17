@@ -1,6 +1,6 @@
 # Secure Communication Suite
 
-A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, PBKDF2-HMAC-SHA256 password hashes, JWTs, and HMAC-SHA-256 message integrity.
+A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, PBKDF2-HMAC-SHA256 password hashes, JWTs, and AES-GCM/RSA-OAEP protected messages.
 
 ## Overview
 
@@ -29,7 +29,10 @@ Client chat page -> Client HTTP API -> TCP socket (:9000) -> Server service (:80
 - Persistent JWT signing and HMAC keys
 - Per-user, reconnectable TCP connections
 - Length-prefixed UTF-8 JSON transport
-- HMAC-SHA-256 message integrity verification
+- AES-256-GCM message encryption and authenticated decryption
+- RSA-3072 OAEP/SHA-256 wrapping of per-message AES keys
+- HMAC-SHA-256 integrity verification of encrypted message envelopes
+- Persistent server RSA keypair and public-key distribution endpoint
 - Persistent server-side message history
 - Live server inbox updates over WebSocket
 - Separate client and server SQLite databases
@@ -42,6 +45,7 @@ Client chat page -> Client HTTP API -> TCP socket (:9000) -> Server service (:80
 - SQLAlchemy async with `aiosqlite`
 - Pydantic
 - Python's standard-library `hashlib` and `hmac` for password hashing
+- `cryptography` for AES-GCM and RSA-OAEP
 - `bcrypt` for verifying and migrating existing bcrypt hashes
 - `python-jose`
 - Python `asyncio`
@@ -61,6 +65,11 @@ backend/
     server_tcp.py
     api/controllers/
     crypto/
+      aes.py
+      envelope.py
+      rsa.py
+      hashing.py
+      key_manager.py
       auth/
         auth_service.py
         jwt.py
@@ -104,6 +113,8 @@ SERVER_TCP_PORT=9000
 
 `JWT_SECRET` is optional. If omitted, the app generates a random JWT signing key and stores it in `backend/keystore/jwt_signing.key`; the HMAC key is generated automatically. If you provide `JWT_SECRET`, it must be at least 32 bytes and is used only when creating the key file for the first time.
 
+The server generates and persists its RSA-3072 private key in `backend/keystore/server_rsa_private.pem`. The client service obtains the corresponding public key from `GET /api/crypto/public-key`; the private key is never returned.
+
 Seed the local demo users:
 
 ```powershell
@@ -146,10 +157,10 @@ Open:
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | Login page |
-| `POST` | `/api/login` | Authenticate, return JWT, and open TCP connection |
+| `POST` | `/api/login` | Authenticate, obtain the server public key, return JWT, and open TCP connection |
 | `GET` | `/api/me` | Validate JWT and return current username |
 | `POST` | `/api/logout` | Close the user's TCP connection |
-| `POST` | `/api/messages` | Send a HMAC-protected message |
+| `POST` | `/api/messages` | Send an encrypted, HMAC-protected message |
 | `GET` | `/api/info` | Basic client service metadata |
 
 ### Server service
@@ -159,6 +170,7 @@ Open:
 | `GET` | `/` | Inbox page |
 | `GET` | `/chat` | Inbox page |
 | `GET` | `/api/messages` | Read persisted message history |
+| `GET` | `/api/crypto/public-key` | Publish the server RSA public key for key wrapping |
 | `WebSocket` | `/ws/inbox` | Receive history and live messages |
 | `GET` | `/api/info` | Basic server service metadata |
 
@@ -168,18 +180,20 @@ Open:
 2. The client verifies the PBKDF2-HMAC-SHA256 password hash in `client_app.db`. Existing bcrypt hashes are upgraded after a successful login.
 3. The client returns a signed JWT and opens a TCP connection to the server.
 4. The chat page sends message text to `POST /api/messages` with a bearer JWT.
-5. The client creates a UUID, UTC timestamp, and HMAC-SHA-256 digest.
-6. The client writes a 4-byte length-prefixed JSON frame to TCP.
-7. The server verifies the HMAC, validates the Pydantic schema, and deduplicates by message ID.
-8. The server stores the message in `server_app.db` and broadcasts it to WebSocket inbox clients.
-9. The server acknowledges the message using its UUID.
+5. The client creates a UUID and UTC timestamp, generates a fresh AES-256 key, and encrypts the message with AES-GCM. The message metadata is authenticated as associated data.
+6. The client wraps the AES key with the server's RSA public key using OAEP/SHA-256 and adds an HMAC-SHA-256 digest over the encrypted envelope.
+7. The client writes a 4-byte length-prefixed JSON frame containing only the encrypted message to TCP.
+8. The server verifies the HMAC, unwraps the AES key with its private key, authenticates/decrypts the message, validates it, and deduplicates by message ID.
+9. The server stores the decrypted message in `server_app.db` and broadcasts it to WebSocket inbox clients.
+10. The server acknowledges the message using its UUID.
 
 The TCP frame format is a big-endian unsigned 32-bit payload length followed by a UTF-8 JSON document. Maximum payload size is 1 MB.
 
 ## Security and operational limits
 
-- HMAC protects integrity and demonstrates possession of the shared key, but it does not encrypt TCP traffic.
-- The raw TCP listener should remain bound to localhost. It does not use TLS.
+- The raw TCP listener should remain bound to localhost. The application envelope encrypts message payloads; the TCP connection itself does not use TLS.
+- The server decrypts messages before storing and broadcasting them, so database contents and inbox updates are plaintext.
+- Browser-to-client API traffic and the public-key endpoint must use authenticated HTTPS outside the local demo; otherwise credentials can be exposed or a network attacker could substitute the RSA public key. Configure trusted TLS and protect the shared HMAC key when deploying services separately.
 - The TCP protocol trusts a submitted sender name; it does not perform a separate per-user cryptographic handshake.
 - JWTs are stored in browser `sessionStorage`.
 - Password hashes and message data are stored locally in SQLite.

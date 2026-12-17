@@ -1,15 +1,26 @@
 from datetime import timezone
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from backend.chat.crypto.rsa import serialize_public_key
 from backend.chat.models.message import ChatMessageRecord
 from backend.chat.schemas.chat import ChatMessage
 from backend.database import get_db
 
 router = APIRouter()
 inbox_connections: set[WebSocket] = set()
+
+
+@router.get("/api/crypto/public-key")
+async def get_crypto_public_key(request: Request) -> dict[str, str]:
+    public_key = serialize_public_key(request.app.state.rsa_private_key.public_key())
+    return {
+        "algorithm": "RSA-OAEP-SHA256",
+        "public_key": public_key.decode("ascii"),
+    }
+
 
 def serialize_message(record: ChatMessageRecord) -> ChatMessage:
     timestamp = record.timestamp
