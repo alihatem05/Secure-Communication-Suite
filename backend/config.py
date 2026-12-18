@@ -17,6 +17,7 @@ SERVER_TCP_HOST = os.environ.get("SERVER_TCP_HOST", "127.0.0.1")
 SERVER_TCP_PORT = int(os.environ.get("SERVER_TCP_PORT", "9000"))
 KEY_STORE_DIR = Path(os.environ.get("KEY_STORE_DIR", str(BACKEND_DIR / "keystore"))).resolve()
 JWT_SECRET_BOOTSTRAP = os.environ.get("JWT_SECRET")
+MESSAGE_STORAGE_KEY = os.environ.get("MESSAGE_STORAGE_KEY")
 ALGORITHM = "HS256"
 JWT_EXPIRY_MINUTES = int(os.environ.get("JWT_EXPIRY_MINUTES"))
 CLIENT_URL = os.environ.get("CLIENT_URL").rstrip("/")

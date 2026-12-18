@@ -66,3 +66,21 @@ def verify_envelope_digest(event: dict[str, Any], key: bytes) -> bool:
         return hmac.compare_digest(bytes.fromhex(expected), bytes.fromhex(received))
     except ValueError:
         return False
+
+
+def inbox_request_digest(username: str, key: bytes) -> str:
+    return hmac_sha256(
+        key,
+        f"message-inbox:{username}".encode("utf-8"),
+    ).hex()
+
+
+def verify_inbox_request(username: str, received: str, key: bytes) -> bool:
+    if len(received) != 64:
+        return False
+    try:
+        tag = bytes.fromhex(received)
+    except ValueError:
+        return False
+    expected = bytes.fromhex(inbox_request_digest(username, key))
+    return hmac.compare_digest(expected, tag)

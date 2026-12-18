@@ -9,8 +9,14 @@ from backend.chat.api.controllers.chat_controller import router as chat_router
 from backend.chat.crypto.key_manager import create_application_key_manager
 from backend.chat.models.base import Base
 from backend.chat.server_tcp import start_tcp_server
-from backend.config import CLIENT_URL, SERVER_DATABASE_URL, SERVER_PAGE_DIR
-from backend.database import init_db, make_engine_and_session
+from backend.chat.crypto.storage import load_storage_key
+from backend.config import (
+    CLIENT_URL,
+    MESSAGE_STORAGE_KEY,
+    SERVER_DATABASE_URL,
+    SERVER_PAGE_DIR,
+)
+from backend.database import init_db, make_engine_and_session, migrate_legacy_messages
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -21,7 +27,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         key_manager = create_application_key_manager()
         app.state.key_manager = key_manager
         app.state.rsa_private_key = key_manager.get_or_create_rsa_private_key()
+        app.state.message_storage_key = load_storage_key(MESSAGE_STORAGE_KEY)
         await init_db(engine, Base.metadata)
+        await migrate_legacy_messages(engine, app.state.message_storage_key)
         tcp_server = await start_tcp_server(app)
         yield
     finally:

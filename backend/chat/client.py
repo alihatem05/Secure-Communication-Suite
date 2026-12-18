@@ -8,7 +8,11 @@ from backend.chat.client_tcp import close_all_connections
 from backend.chat.crypto.key_manager import create_application_key_manager
 from backend.chat.models.base import ClientBase
 from backend.config import CLIENT_DATABASE_URL, CLIENT_PAGE_DIR, LOGIN_PAGE_DIR, SERVER_URL
-from backend.database import init_db, make_engine_and_session
+from backend.database import (
+    ensure_user_public_key_column,
+    init_db,
+    make_engine_and_session,
+)
 
 
 @asynccontextmanager
@@ -18,6 +22,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         app.state.key_manager = create_application_key_manager()
         await init_db(engine, ClientBase.metadata)
+        await ensure_user_public_key_column(engine)
         yield
     finally:
         await close_all_connections()

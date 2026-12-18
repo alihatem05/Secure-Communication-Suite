@@ -17,7 +17,7 @@ function renderMessages(messages) {
     heading.className = "message-heading";
 
     const sender = document.createElement("strong");
-    sender.textContent = message.sender;
+    sender.textContent = `${message.sender} to ${message.recipient}`;
 
     const time = document.createElement("time");
     const sentAt = new Date(message.timestamp);
@@ -28,7 +28,7 @@ function renderMessages(messages) {
     });
 
     const text = document.createElement("p");
-    text.textContent = message.text;
+    text.textContent = "End-to-end encrypted message. Open the client chat to decrypt it.";
 
     heading.append(sender, time);
     item.append(heading, text);

@@ -1,14 +1,14 @@
 # Secure Communication Suite
 
-A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, PBKDF2-HMAC-SHA256 password hashes, JWTs, and AES-GCM/RSA-OAEP protected messages.
+A local two-service chat system built with FastAPI, SQLite, raw TCP, browser WebSockets, PBKDF2-HMAC-SHA256 password hashes, JWTs, browser-to-browser AES-GCM/RSA-OAEP encryption, and encrypted message storage.
 
 ## Overview
 
 The suite separates identity from message delivery:
 
 - The **client service** owns browser login and user credentials.
-- The **server service** receives authenticated application messages, stores history, and broadcasts it to inbox browsers.
-- The browser uses HTTP for login and sending, TCP for client-to-server delivery, and WebSocket for live inbox updates.
+- The **server service** receives user-encrypted messages, encrypts them again for storage, and relays ciphertext without seeing message plaintext.
+- Browsers generate and retain non-exportable RSA private keys locally; the client API publishes public keys and routes direct messages.
 
 ```text
 Login browser -> Client HTTP API (:8001)
@@ -27,12 +27,12 @@ Client chat page -> Client HTTP API -> TCP socket (:9000) -> Server service (:80
 - Automatic migration of existing bcrypt password hashes after a successful login
 - JWT-based authorization for client HTTP endpoints
 - Persistent JWT signing and HMAC keys
+- Browser-held RSA-3072 identity keys stored as non-extractable CryptoKeys in IndexedDB
+- One-to-one end-to-end message encryption with AES-256-GCM and RSA-OAEP/SHA-256 key wrapping for sender and recipient
+- AES-256-GCM encryption of stored message envelopes using a separately provisioned storage key
 - Per-user, reconnectable TCP connections
 - Length-prefixed UTF-8 JSON transport
-- AES-256-GCM message encryption and authenticated decryption
-- RSA-3072 OAEP/SHA-256 wrapping of per-message AES keys
-- HMAC-SHA-256 integrity verification of encrypted message envelopes
-- Persistent server RSA keypair and public-key distribution endpoint
+- RSA-3072 OAEP/SHA-256 transport-envelope key wrapping and HMAC-SHA-256 integrity verification
 - Persistent server-side message history
 - Live server inbox updates over WebSocket
 - Separate client and server SQLite databases
@@ -70,6 +70,7 @@ backend/
       rsa.py
       hashing.py
       key_manager.py
+      storage.py
       auth/
         auth_service.py
         jwt.py
@@ -81,8 +82,13 @@ backend/
 frontend/
   login/
   client/
+    app.js
+    crypto.mjs
+    index.html
+    styles.css
   server/
 seed_users.py
+tests/
 README.md
 REPOSITORY_CONTEXT.md
 CSE461 Project Specification.pdf
@@ -109,11 +115,16 @@ CLIENT_URL=http://127.0.0.1:8001
 SERVER_URL=http://127.0.0.1:8000
 SERVER_TCP_HOST=127.0.0.1
 SERVER_TCP_PORT=9000
+MESSAGE_STORAGE_KEY=<base64-encoded 32-byte key>
 ```
 
 `JWT_SECRET` is optional. If omitted, the app generates a random JWT signing key and stores it in `backend/keystore/jwt_signing.key`; the HMAC key is generated automatically. If you provide `JWT_SECRET`, it must be at least 32 bytes and is used only when creating the key file for the first time.
 
-The server generates and persists its RSA-3072 private key in `backend/keystore/server_rsa_private.pem`. The client service obtains the corresponding public key from `GET /api/crypto/public-key`; the private key is never returned.
+Generate `MESSAGE_STORAGE_KEY` once with `python -c "import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"`. Store it in the server's protected environment or a secret manager, not in source control or the database. The server refuses to start if the key is absent or invalid; losing it makes stored message envelopes unrecoverable.
+
+The server generates and persists an RSA-3072 transport key in `backend/keystore/server_rsa_private.pem`. The client service obtains its public key from `GET /api/crypto/public-key`; this key protects the client-service-to-server transport envelope, not user-to-user messages.
+
+Each browser generates a separate RSA-3072 user keypair. Its private key is non-extractable and remains in that browser's IndexedDB; only the public key is registered with the client service. Clearing browser data or replacing that public key can make prior messages unreadable. There is no multi-device key synchronization or key recovery.
 
 Seed the local demo users:
 
@@ -159,8 +170,11 @@ Open:
 | `GET` | `/` | Login page |
 | `POST` | `/api/login` | Authenticate, obtain the server public key, return JWT, and open TCP connection |
 | `GET` | `/api/me` | Validate JWT and return current username |
+| `PUT` | `/api/keys/me` | Register the browser's RSA public key |
+| `GET` | `/api/keys` | List registered public keys for direct messaging |
 | `POST` | `/api/logout` | Close the user's TCP connection |
-| `POST` | `/api/messages` | Send an encrypted, HMAC-protected message |
+| `POST` | `/api/messages` | Relay an end-to-end encrypted direct message |
+| `GET` | `/api/messages` | Read messages sent or received by the authenticated user |
 | `GET` | `/api/info` | Basic client service metadata |
 
 ### Server service
@@ -169,7 +183,7 @@ Open:
 | --- | --- | --- |
 | `GET` | `/` | Inbox page |
 | `GET` | `/chat` | Inbox page |
-| `GET` | `/api/messages` | Read persisted message history |
+| `GET` | `/api/messages` | Return per-user encrypted message history to an HMAC-authenticated client service |
 | `GET` | `/api/crypto/public-key` | Publish the server RSA public key for key wrapping |
 | `WebSocket` | `/ws/inbox` | Receive history and live messages |
 | `GET` | `/api/info` | Basic server service metadata |
@@ -179,24 +193,42 @@ Open:
 1. The login page submits credentials to the client service.
 2. The client verifies the PBKDF2-HMAC-SHA256 password hash in `client_app.db`. Existing bcrypt hashes are upgraded after a successful login.
 3. The client returns a signed JWT and opens a TCP connection to the server.
-4. The chat page sends message text to `POST /api/messages` with a bearer JWT.
-5. The client creates a UUID and UTC timestamp, generates a fresh AES-256 key, and encrypts the message with AES-GCM. The message metadata is authenticated as associated data.
-6. The client wraps the AES key with the server's RSA public key using OAEP/SHA-256 and adds an HMAC-SHA-256 digest over the encrypted envelope.
-7. The client writes a 4-byte length-prefixed JSON frame containing only the encrypted message to TCP.
-8. The server verifies the HMAC, unwraps the AES key with its private key, authenticates/decrypts the message, validates it, and deduplicates by message ID.
-9. The server stores the decrypted message in `server_app.db` and broadcasts it to WebSocket inbox clients.
-10. The server acknowledges the message using its UUID.
+4. The browser encrypts the message for its sender and recipient, then sends the ciphertext to `POST /api/messages` with a bearer JWT.
+5. The browser obtains the recipient's registered public key and creates a UUID, timestamp, fresh AES-256 key, and nonce.
+6. The browser encrypts message text with AES-GCM, authenticating the sender, recipient, ID, and timestamp as associated data. It wraps the AES key independently to the sender's and recipient's RSA public keys.
+7. The browser sends only this end-to-end encrypted envelope to the authenticated client API. The client service wraps the envelope for server transport and authenticates it with HMAC-SHA-256.
+8. The server verifies and decrypts only the client/server transport envelope. It cannot decrypt the user-to-user message.
+9. The server encrypts the stored envelope with AES-GCM using `MESSAGE_STORAGE_KEY`, writes it to `server_app.db`, and broadcasts only the end-to-end ciphertext and metadata.
+10. The recipient's authenticated client API returns messages addressed to that user. The browser unwraps the AES key using its local private key and decrypts the message; the sender can decrypt their copy as well.
 
 The TCP frame format is a big-endian unsigned 32-bit payload length followed by a UTF-8 JSON document. Maximum payload size is 1 MB.
 
+## Tests
+
+Run the Python tests with `python -m pytest` and the browser Web Crypto tests with Node.js 20 or newer using `node --test tests\crypto.test.mjs`.
+
+The test cases cover:
+
+- Client public-key registration, key listing, and key replacement detection
+- Authenticated direct-message submission, sender binding, and service-authenticated recipient inbox filtering
+- Browser sender/recipient decryption, third-party rejection, and ciphertext/metadata tampering
+- RSA transport-envelope encryption and HMAC tampering
+- TCP pipeline storage and rejection of an invalid HMAC
+- At-rest key validation, AES-GCM storage integrity, and legacy plaintext-column migration
+
+Last verified: **10 Python tests passed** and **2 Node.js tests passed**.
+
 ## Security and operational limits
 
-- The raw TCP listener should remain bound to localhost. The application envelope encrypts message payloads; the TCP connection itself does not use TLS.
-- The server decrypts messages before storing and broadcasting them, so database contents and inbox updates are plaintext.
-- Browser-to-client API traffic and the public-key endpoint must use authenticated HTTPS outside the local demo; otherwise credentials can be exposed or a network attacker could substitute the RSA public key. Configure trusted TLS and protect the shared HMAC key when deploying services separately.
-- The TCP protocol trusts a submitted sender name; it does not perform a separate per-user cryptographic handshake.
+- The server cannot decrypt user-to-user messages, but sender/recipient names, IDs, and timestamps remain visible to the server and public inbox WebSocket.
+- Database message envelopes are AES-GCM encrypted at rest with a key separate from the database. Key loss prevents recovery; rotating the key requires re-encrypting stored rows.
+- Browser-to-client HTTP traffic and public-key distribution must use authenticated HTTPS outside the local demo. Without HTTPS, credentials and key authenticity are exposed to active network attackers.
+- The raw TCP listener should remain bound to localhost. The transport envelope has HMAC integrity; the TCP connection itself does not use TLS.
+- The server's public WebSocket exposes encrypted envelopes and message metadata. The client message API requires JWT authentication and filters messages to the logged-in sender/recipient.
+- A browser private key is local to one browser profile. Clearing IndexedDB or replacing a key prevents reading older messages encrypted to the previous key.
+- The TCP protocol trusts the authenticated client service to provide the sender identity; it does not independently authenticate each user at the TCP layer.
 - JWTs are stored in browser `sessionStorage`.
-- Password hashes and message data are stored locally in SQLite.
+- Password hashes and message metadata are stored locally in SQLite. Public keys are stored in the client database.
 - Key files are not encrypted at rest. The key directory must be protected.
 - This repository is a local/academic project, not a production hardened communication system.
 

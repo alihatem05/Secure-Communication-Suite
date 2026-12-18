@@ -14,12 +14,7 @@ def encrypt(plaintext: bytes, key: bytes, associated_data: bytes) -> tuple[bytes
     return nonce, AESGCM(key).encrypt(nonce, plaintext, associated_data)
 
 
-def decrypt(
-    ciphertext: bytes,
-    nonce: bytes,
-    key: bytes,
-    associated_data: bytes,
-) -> bytes:
+def decrypt(ciphertext: bytes, nonce: bytes, key: bytes, associated_data: bytes) -> bytes:
     if len(key) != KEY_SIZE:
         raise ValueError("AES-256 requires a 32-byte key.")
     if len(nonce) != NONCE_SIZE:

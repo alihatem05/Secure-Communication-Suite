@@ -1,10 +1,12 @@
 from datetime import timezone
-from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from backend.chat.crypto.hashing import verify_inbox_request
 from backend.chat.crypto.rsa import serialize_public_key
+from backend.chat.crypto.storage import decrypt_at_rest, encrypt_at_rest
 from backend.chat.models.message import ChatMessageRecord
 from backend.chat.schemas.chat import ChatMessage
 from backend.database import get_db
@@ -22,26 +24,45 @@ async def get_crypto_public_key(request: Request) -> dict[str, str]:
     }
 
 
-def serialize_message(record: ChatMessageRecord) -> ChatMessage:
+def serialize_message(record: ChatMessageRecord, storage_key: bytes) -> ChatMessage:
     timestamp = record.timestamp
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
-    return ChatMessage(
-        id=record.id,
-        sender=record.sender,
-        text=record.text,
-        timestamp=timestamp,
+    payload = decrypt_at_rest(record.encrypted_payload, storage_key)
+    return ChatMessage.model_validate(
+        {
+            "id": record.id,
+            "sender": record.sender,
+            "recipient": record.recipient,
+            "timestamp": timestamp,
+            **payload,
+        }
     )
 
-async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
+
+async def store_message(
+    db: AsyncSession,
+    message: ChatMessage,
+    storage_key: bytes,
+) -> ChatMessage:
     timestamp = message.timestamp
     if timestamp.tzinfo is not None:
         timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
 
+    encrypted_payload = encrypt_at_rest(
+        {
+            "nonce": message.nonce,
+            "ciphertext": message.ciphertext,
+            "sender_encrypted_key": message.sender_encrypted_key,
+            "recipient_encrypted_key": message.recipient_encrypted_key,
+        },
+        storage_key,
+    )
     statement = insert(ChatMessageRecord).values(
         id=message.id,
         sender=message.sender,
-        text=message.text,
+        recipient=message.recipient,
+        encrypted_payload=encrypted_payload,
         timestamp=timestamp,
     )
     await db.execute(statement.on_conflict_do_nothing(index_elements=["id"]))
@@ -50,7 +71,7 @@ async def store_message(db: AsyncSession, message: ChatMessage) -> ChatMessage:
     result = await db.execute(
         select(ChatMessageRecord).where(ChatMessageRecord.id == message.id)
     )
-    return serialize_message(result.scalar_one())
+    return serialize_message(result.scalar_one(), storage_key)
 
 
 async def broadcast_message(message: ChatMessage):
@@ -63,14 +84,33 @@ async def broadcast_message(message: ChatMessage):
 
 
 @router.get("/api/messages", response_model=list[ChatMessage])
-async def get_messages(db: AsyncSession = Depends(get_db)) -> list[ChatMessage]:
-    result = await db.execute(
-        select(ChatMessageRecord).order_by(
-            ChatMessageRecord.timestamp,
-            ChatMessageRecord.id,
+async def get_messages(
+    request: Request,
+    username: str,
+    service_auth: str = Header(alias="X-Service-Auth"),
+    db: AsyncSession = Depends(get_db),
+) -> list[ChatMessage]:
+    hmac_key = request.app.state.key_manager.get_or_create_secret_key("message_hmac")
+    if not verify_inbox_request(username, service_auth, hmac_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Service authentication failed.",
         )
+    result = await db.execute(
+        select(ChatMessageRecord)
+        .where(
+            ChatMessageRecord.recipient != "",
+            or_(
+                ChatMessageRecord.sender == username,
+                ChatMessageRecord.recipient == username,
+            )
+        )
+        .order_by(ChatMessageRecord.timestamp, ChatMessageRecord.id)
     )
-    return [serialize_message(record) for record in result.scalars()]
+    storage_key = request.app.state.message_storage_key
+    return [
+        serialize_message(record, storage_key) for record in result.scalars()
+    ]
 
 
 @router.websocket("/ws/inbox")
@@ -81,13 +121,16 @@ async def inbox_websocket(websocket: WebSocket):
         session_factory = websocket.app.state.session_factory
         async with session_factory() as db:
             result = await db.execute(
-                select(ChatMessageRecord).order_by(
-                    ChatMessageRecord.timestamp,
-                    ChatMessageRecord.id,
-                )
+                select(ChatMessageRecord)
+                .where(ChatMessageRecord.recipient != "")
+                .order_by(ChatMessageRecord.timestamp, ChatMessageRecord.id)
             )
             messages = [
-                serialize_message(record) for record in result.scalars()
+                serialize_message(
+                    record,
+                    websocket.app.state.message_storage_key,
+                )
+                for record in result.scalars()
             ]
 
         await websocket.send_json(

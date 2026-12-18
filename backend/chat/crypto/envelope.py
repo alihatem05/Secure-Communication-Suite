@@ -1,10 +1,8 @@
 import base64
 import binascii
 import json
-
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
-
 from backend.chat.crypto.aes import decrypt, encrypt, generate_key
 from backend.chat.crypto.rsa import decrypt_key, encrypt_key
 
@@ -22,11 +20,7 @@ def _associated_data(fields: dict[str, object]) -> bytes:
     return json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def encrypt_message(
-    text: str,
-    fields: dict[str, object],
-    public_key: RSAPublicKey,
-) -> dict[str, str]:
+def encrypt_message(text: str, fields: dict[str, object], public_key: RSAPublicKey) -> dict[str, str]:
     if not isinstance(text, str):
         raise EnvelopeError("Message text must be a string.")
     key = generate_key()
@@ -43,10 +37,7 @@ def encrypt_message(
     }
 
 
-def decrypt_message(
-    envelope: dict[str, object],
-    private_key: RSAPrivateKey,
-) -> str:
+def decrypt_message(envelope: dict[str, object], private_key: RSAPrivateKey) -> str:
     encoded_values = [
         envelope.get("encrypted_key"),
         envelope.get("nonce"),

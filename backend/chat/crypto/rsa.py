@@ -36,6 +36,8 @@ def load_public_key(public_key_pem: bytes) -> RSAPublicKey:
         raise ValueError("The server RSA public key is invalid.") from error
     if not isinstance(public_key, RSAPublicKey):
         raise ValueError("The server key is not an RSA public key.")
+    if public_key.key_size != RSA_KEY_SIZE:
+        raise ValueError("RSA public keys must be 3072 bits.")
     return public_key
 
 

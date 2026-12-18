@@ -22,7 +22,7 @@ body {
 
 h1, h2, p { margin: 0; }
 
-button, input, textarea { font: inherit; }
+button, input, textarea, select { font: inherit; }
 
 .btn-primary {
   min-height: 44px;
@@ -129,7 +129,8 @@ button, input, textarea { font: inherit; }
 .composer label { font-weight: 500; }
 
 .composer input,
-.composer textarea {
+.composer textarea,
+.composer select {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -153,6 +154,12 @@ button, input, textarea { font: inherit; }
   box-shadow: 0 0 0 3px rgba(59, 91, 219, 0.15);
 }
 
+.composer select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 91, 219, 0.15);
+}
+
 .composer .btn-primary {
   align-self: flex-end;
   margin-top: 8px;
@@ -170,4 +177,38 @@ button, input, textarea { font: inherit; }
   color: var(--muted);
   font-size: 0.78rem;
   line-height: 1.5;
+}
+
+.inbox {
+  margin-top: 32px;
+}
+
+.inbox h2 {
+  margin-bottom: 12px;
+  font-family: var(--font-display);
+  font-size: 1.4rem;
+}
+
+.messages {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.message {
+  display: grid;
+  gap: 8px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+
+.message time {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.message p {
+  white-space: pre-wrap;
 }
