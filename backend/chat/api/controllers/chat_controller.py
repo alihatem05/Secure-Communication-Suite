@@ -31,8 +31,6 @@ def serialize_message(
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     payload = decrypt_at_rest(record.encrypted_payload, storage_key)
-    if "text" not in payload and "legacy_text" in payload:
-        payload["text"] = payload.pop("legacy_text")
     try:
         return ChatMessage.model_validate({
             "id": record.id,

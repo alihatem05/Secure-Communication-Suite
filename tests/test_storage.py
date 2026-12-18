@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import secrets
-from datetime import datetime
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -18,7 +17,7 @@ from backend.chat.models.base import Base
 from backend.chat.models.message import ChatMessageRecord
 from backend.chat.schemas.chat import ChatMessage
 from backend.chat.api.controllers.chat_controller import serialize_message, store_message
-from backend.database import migrate_legacy_messages, remove_user_public_key_column
+from backend.database import remove_user_public_key_column
 
 
 def test_storage_key_requires_base64_encoded_32_bytes():
@@ -70,129 +69,6 @@ def test_message_database_encrypts_text_at_rest():
         await engine.dispose()
 
     asyncio.run(run())
-
-
-def test_legacy_plaintext_column_is_encrypted_and_removed():
-    async def run():
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-        key = secrets.token_bytes(32)
-        async with engine.begin() as connection:
-            await connection.execute(
-                text(
-                    "CREATE TABLE chat_messages ("
-                    "id VARCHAR(100) PRIMARY KEY, "
-                    "sender VARCHAR(40) NOT NULL, "
-                    "recipient VARCHAR(40) NOT NULL DEFAULT '', "
-                    "text TEXT NOT NULL, "
-                    "timestamp DATETIME NOT NULL)"
-                )
-            )
-            await connection.execute(
-                text(
-                    "INSERT INTO chat_messages (id, sender, text, timestamp) "
-                    "VALUES ('old-1', 'alice', 'legacy secret', '2026-12-17')"
-                )
-            )
-
-        await migrate_legacy_messages(engine, key)
-        async with engine.connect() as connection:
-            columns = await connection.run_sync(
-                lambda sync_connection: {
-                    column["name"]
-                    for column in inspect(sync_connection).get_columns(
-                        "chat_messages"
-                    )
-                }
-            )
-            row = (
-                await connection.execute(
-                    text(
-                        "SELECT encrypted_payload "
-                        "FROM chat_messages WHERE id = 'old-1'"
-                    )
-                )
-            ).one()
-
-        assert "text" not in columns
-        assert "recipient" not in columns
-        assert "legacy secret" not in row.encrypted_payload
-        assert decrypt_at_rest(row.encrypted_payload, key) == {
-            "text": "legacy secret"
-        }
-        await engine.dispose()
-
-    asyncio.run(run())
-
-
-def test_existing_encrypted_direct_messages_are_removed_from_recipient_schema():
-    async def run():
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-        key = secrets.token_bytes(32)
-        old_payload = encrypt_at_rest(
-            {
-                "nonce": "A" * 16,
-                "ciphertext": "B" * 24,
-                "sender_encrypted_key": "C" * 512,
-                "recipient_encrypted_key": "D" * 512,
-            },
-            key,
-        )
-        async with engine.begin() as connection:
-            await connection.execute(
-                text(
-                    "CREATE TABLE chat_messages ("
-                    "id VARCHAR(100) PRIMARY KEY, "
-                    "sender VARCHAR(40) NOT NULL, "
-                    "recipient VARCHAR(40) NOT NULL, "
-                    "encrypted_payload TEXT NOT NULL, "
-                    "timestamp DATETIME NOT NULL)"
-                )
-            )
-            await connection.execute(
-                text(
-                    "INSERT INTO chat_messages "
-                    "(id, sender, recipient, encrypted_payload, timestamp) "
-                    "VALUES ('old-e2e', 'alice', 'bob', :payload, '2026-12-17')"
-                ),
-                {"payload": old_payload},
-            )
-
-        await migrate_legacy_messages(engine, key)
-        async with engine.connect() as connection:
-            columns = await connection.run_sync(
-                lambda sync_connection: {
-                    column["name"]
-                    for column in inspect(sync_connection).get_columns(
-                        "chat_messages"
-                    )
-                }
-            )
-
-        assert "recipient" not in columns
-        assert serialize_message(
-            ChatMessageRecord(
-                id="old-e2e",
-                sender="alice",
-                timestamp=datetime(2026, 12, 17),
-                encrypted_payload=old_payload,
-            ),
-            key,
-        ) is None
-        await engine.dispose()
-
-    asyncio.run(run())
-
-
-def test_previous_legacy_text_payload_remains_readable():
-    key = secrets.token_bytes(32)
-    record = ChatMessageRecord(
-        id="legacy-payload",
-        sender="alice",
-        timestamp=datetime(2026, 12, 17),
-        encrypted_payload=encrypt_at_rest({"legacy_text": "old message"}, key),
-    )
-
-    assert serialize_message(record, key).text == "old message"
 
 
 def test_obsolete_user_public_key_column_is_removed():

@@ -200,14 +200,14 @@ The test cases cover:
 - Authenticated message submission and sender binding
 - RSA transport-envelope encryption and HMAC tampering
 - TCP pipeline storage and rejection of an invalid HMAC
-- At-rest key validation, AES-GCM storage integrity, and migration of legacy plaintext and recipient/key columns
+- At-rest key validation, AES-GCM storage integrity, and obsolete client public-key column cleanup
 
-Last verified: **11 Python tests passed**.
+Last verified: **8 Python tests passed**.
 
 ## Security and operational limits
 
 - The server decrypts transport messages and can read message text before storing it encrypted at rest. The shared inbox WebSocket is publicly readable.
-- Existing messages encrypted for browser recipients are not readable by the server and are omitted from the shared history after the recipient schema is removed.
+- Existing messages encrypted for browser recipients are not readable by the server. Legacy server database schemas are not migrated automatically and may need to be recreated or migrated separately.
 - Database message text is AES-GCM encrypted at rest with a key separate from the database. Key loss prevents recovery; rotating the key requires re-encrypting stored rows.
 - Browser-to-client HTTP traffic and transport public-key distribution must use authenticated HTTPS outside the local demo. Without HTTPS, credentials and message submissions are exposed to active network attackers.
 - The raw TCP listener should remain bound to localhost. The transport envelope has HMAC integrity; the TCP connection itself does not use TLS.
