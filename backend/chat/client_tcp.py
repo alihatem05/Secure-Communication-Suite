@@ -1,13 +1,22 @@
 import asyncio
+import ssl
 from asyncio import StreamReader, StreamWriter
 from typing import Any
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from backend.chat.net.framing import recv_json, send_json
+from backend.chat.net.tls import create_client_context
+from backend.config import TLS_CA_FILE, TLS_SERVER_NAME
 
 TIMEOUT = 10.0
 
 class ServerConnection:
-    def __init__(self, host: str, port: int, public_key: RSAPublicKey):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        public_key: RSAPublicKey,
+        ssl_context: ssl.SSLContext | None = None,
+    ):
         self.host = host
         self.port = port
         self.public_key = public_key
@@ -15,12 +24,20 @@ class ServerConnection:
         self.writer: StreamWriter | None = None
         self.username: str | None = None
         self._lock = asyncio.Lock()
+        self._ssl_context = ssl_context or create_client_context(TLS_CA_FILE)
+        self._server_hostname = TLS_SERVER_NAME or host
 
     async def _open(self):
         if self.writer is not None and not self.writer.is_closing():
             return
         self.reader, self.writer = await asyncio.wait_for(
-            asyncio.open_connection(self.host, self.port),
+            asyncio.open_connection(
+                self.host,
+                self.port,
+                ssl=self._ssl_context,
+                server_hostname=self._server_hostname,
+                ssl_handshake_timeout=TIMEOUT,
+            ),
             TIMEOUT,
         )
 

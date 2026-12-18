@@ -9,7 +9,8 @@ from backend.chat.crypto.envelope import EnvelopeError, decrypt_message
 from backend.chat.crypto.hashing import verify_envelope_digest
 from backend.chat.net.framing import recv_json, send_json
 from backend.chat.schemas.chat import ChatMessage, EncryptedMessage
-from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT
+from backend.chat.net.tls import create_server_context
+from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT, TLS_CERT_FILE, TLS_KEY_FILE
 
 async def handle_client(reader: StreamReader, writer: StreamWriter, app: FastAPI) -> None:
     try:
@@ -116,4 +117,10 @@ async def start_tcp_server(app: FastAPI) -> asyncio.Server:
     async def client_connected(reader: StreamReader, writer: StreamWriter):
         await handle_client(reader, writer, app)
 
-    return await asyncio.start_server(client_connected, SERVER_TCP_HOST, SERVER_TCP_PORT)
+    return await asyncio.start_server(
+        client_connected,
+        SERVER_TCP_HOST,
+        SERVER_TCP_PORT,
+        ssl=create_server_context(TLS_CERT_FILE, TLS_KEY_FILE),
+        ssl_handshake_timeout=10.0,
+    )

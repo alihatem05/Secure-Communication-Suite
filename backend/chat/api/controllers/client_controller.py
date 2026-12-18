@@ -16,10 +16,7 @@ router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-async def get_current_username(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-):
+async def get_current_username(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
     username = (
         decode_access_token(
             credentials.credentials,
@@ -61,7 +58,10 @@ async def login(credentials: LoginRequest, request: Request):
     )
 
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(
+            timeout=5.0,
+            verify=request.app.state.tls_context,
+        ) as client:
             response = await client.get(f"{SERVER_URL}/api/crypto/public-key")
             response.raise_for_status()
             key_data = response.json()
@@ -85,7 +85,12 @@ async def login(credentials: LoginRequest, request: Request):
             detail="The server returned an invalid encryption key.",
         ) from error
 
-    connection = ServerConnection(SERVER_TCP_HOST, SERVER_TCP_PORT, public_key)
+    connection = ServerConnection(
+        SERVER_TCP_HOST,
+        SERVER_TCP_PORT,
+        public_key,
+        request.app.state.tls_context,
+    )
     try:
         await connection.connect(username)
     except ConnectionError as error:
@@ -128,11 +133,7 @@ async def logout(username: str = Depends(get_current_username)) -> Response:
 
 
 @router.post("/messages")
-async def send_message(
-    message: MessageSubmission,
-    request: Request,
-    username: str = Depends(get_current_username),
-):
+async def send_message(message: MessageSubmission, request: Request, username: str = Depends(get_current_username)):
     if message.sender != username:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

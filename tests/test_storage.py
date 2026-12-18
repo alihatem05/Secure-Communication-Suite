@@ -5,7 +5,6 @@ import secrets
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy import inspect, text
 
 from backend.chat.crypto.storage import (
     StorageEncryptionError,
@@ -17,7 +16,6 @@ from backend.chat.models.base import Base
 from backend.chat.models.message import ChatMessageRecord
 from backend.chat.schemas.chat import ChatMessage
 from backend.chat.api.controllers.chat_controller import serialize_message, store_message
-from backend.database import remove_user_public_key_column
 
 
 def test_storage_key_requires_base64_encoded_32_bytes():
@@ -66,32 +64,6 @@ def test_message_database_encrypts_text_at_rest():
             assert message.text not in record.encrypted_payload
             assert serialize_message(record, key) == saved
 
-        await engine.dispose()
-
-    asyncio.run(run())
-
-
-def test_obsolete_user_public_key_column_is_removed():
-    async def run():
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-        async with engine.begin() as connection:
-            await connection.execute(
-                text(
-                    "CREATE TABLE users ("
-                    "id INTEGER PRIMARY KEY, "
-                    "username TEXT NOT NULL, "
-                    "public_key TEXT)"
-                )
-            )
-        await remove_user_public_key_column(engine)
-        async with engine.connect() as connection:
-            columns = await connection.run_sync(
-                lambda sync_connection: {
-                    column["name"]
-                    for column in inspect(sync_connection).get_columns("users")
-                }
-            )
-        assert "public_key" not in columns
         await engine.dispose()
 
     asyncio.run(run())

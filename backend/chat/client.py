@@ -7,8 +7,9 @@ from backend.chat.api.controllers.client_controller import router as client_rout
 from backend.chat.client_tcp import close_all_connections
 from backend.chat.crypto.key_manager import create_application_key_manager
 from backend.chat.models.base import ClientBase
-from backend.config import CLIENT_DATABASE_URL, CLIENT_PAGE_DIR, LOGIN_PAGE_DIR, SERVER_URL
-from backend.database import (init_db, make_engine_and_session, remove_user_public_key_column)
+from backend.chat.net.tls import create_client_context
+from backend.config import CLIENT_DATABASE_URL, CLIENT_PAGE_DIR, LOGIN_PAGE_DIR, SERVER_URL, TLS_CA_FILE
+from backend.database import init_db, make_engine_and_session
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -16,8 +17,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.session_factory = session_factory
     try:
         app.state.key_manager = create_application_key_manager()
+        app.state.tls_context = create_client_context(TLS_CA_FILE)
         await init_db(engine, ClientBase.metadata)
-        await remove_user_public_key_column(engine)
         yield
     finally:
         await close_all_connections()

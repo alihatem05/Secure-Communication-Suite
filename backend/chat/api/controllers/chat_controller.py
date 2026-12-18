@@ -23,10 +23,7 @@ async def get_crypto_public_key(request: Request) -> dict[str, str]:
     }
 
 
-def serialize_message(
-    record: ChatMessageRecord,
-    storage_key: bytes,
-) -> ChatMessage | None:
+def serialize_message(record: ChatMessageRecord, storage_key: bytes) -> ChatMessage | None:
     timestamp = record.timestamp
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
@@ -42,11 +39,7 @@ def serialize_message(
         return None
 
 
-async def store_message(
-    db: AsyncSession,
-    message: ChatMessage,
-    storage_key: bytes,
-) -> ChatMessage:
+async def store_message(db: AsyncSession, message: ChatMessage, storage_key: bytes) -> ChatMessage:
     timestamp = message.timestamp
     if timestamp.tzinfo is not None:
         timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)

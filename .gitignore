@@ -7,6 +7,10 @@ __pycache__/
 # Backend
 backend/.env
 backend/keystore/
+backend/certs/
+backend/tls-cert.pem
+backend/tls-key.pem
+backend/tls-ca-cert.pem
 backend/app.db
 backend/server_app.db
 backend/client_app.db
