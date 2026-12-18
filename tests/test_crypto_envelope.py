@@ -14,26 +14,26 @@ def private_key():
     return generate_private_key()
 
 
-def test_transport_envelope_wraps_and_authenticates_the_user_ciphertext(private_key):
+def test_transport_envelope_wraps_and_authenticates_a_message(private_key):
     metadata = {
         "type": "message",
         "id": "message-1",
         "sender": "alice",
         "timestamp": "2026-12-17T20:45:00+00:00",
     }
-    user_ciphertext = (
-        '{"id":"message-1","sender":"alice","recipient":"bob",'
-        '"ciphertext":"not plaintext"}'
+    message = (
+        '{"id":"message-1","sender":"alice",'
+        '"text":"message for server"}'
     )
     payload = {
         **metadata,
-        **encrypt_message(user_ciphertext, metadata, private_key.public_key()),
+        **encrypt_message(message, metadata, private_key.public_key()),
     }
     payload["digest"] = envelope_digest(payload, b"service HMAC key")
 
-    assert user_ciphertext not in str(payload)
+    assert message not in str(payload)
     assert verify_envelope_digest(payload, b"service HMAC key")
-    assert decrypt_message(payload, private_key) == user_ciphertext
+    assert decrypt_message(payload, private_key) == message
 
 
 def test_transport_envelope_rejects_tampering(private_key):

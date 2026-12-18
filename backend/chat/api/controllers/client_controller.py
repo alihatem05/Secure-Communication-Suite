@@ -2,20 +2,15 @@ import json
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import ValidationError
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 from backend.chat.client_tcp import ServerConnection, connections_lock, server_connections
 from backend.chat.crypto.envelope import encrypt_message
-from backend.chat.crypto.hashing import envelope_digest, inbox_request_digest
-from backend.chat.crypto.rsa import (load_public_key, serialize_public_key)
+from backend.chat.crypto.hashing import envelope_digest
+from backend.chat.crypto.rsa import load_public_key
 from backend.chat.crypto.auth.auth_service import authenticate_user
 from backend.chat.crypto.auth.jwt import create_access_token, decode_access_token
-from backend.chat.models.user import User
 from backend.chat.schemas.auth import LoginRequest, TokenResponse
-from backend.chat.schemas.chat import MessageSubmission, PublicKeyEntry, PublicKeySubmission
+from backend.chat.schemas.chat import MessageSubmission
 from backend.config import SERVER_TCP_HOST, SERVER_TCP_PORT, SERVER_URL
-from backend.database import get_db
 
 router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -132,96 +127,10 @@ async def logout(username: str = Depends(get_current_username)) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.put("/keys/me")
-async def register_public_key(
-    payload: PublicKeySubmission,
-    db: AsyncSession = Depends(get_db),
-    username: str = Depends(get_current_username),
-) -> dict[str, object]:
-    try:
-        public_key = load_public_key(payload.public_key.encode("ascii"))
-    except (UnicodeEncodeError, ValueError) as error:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="A valid RSA-3072 public key is required.",
-        ) from error
-
-    result = await db.execute(select(User).where(User.username == username))
-    user = result.scalar_one_or_none()
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="The authenticated account no longer exists.",
-        )
-
-    normalized_key = serialize_public_key(public_key).decode("ascii")
-    changed = user.public_key is not None and user.public_key != normalized_key
-    user.public_key = normalized_key
-    await db.commit()
-    return {
-        "username": username,
-        "public_key": normalized_key,
-        "changed": changed,
-    }
-
-
-@router.get("/keys", response_model=list[PublicKeyEntry])
-async def get_public_keys(
-    db: AsyncSession = Depends(get_db),
-    username: str = Depends(get_current_username),
-) -> list[PublicKeyEntry]:
-    result = await db.execute(
-        select(User)
-        .where(User.public_key.is_not(None))
-        .order_by(User.username)
-    )
-    return [
-        PublicKeyEntry(username=user.username, public_key=user.public_key)
-        for user in result.scalars()
-        if user.public_key is not None
-    ]
-
-
-@router.get("/messages", response_model=list[MessageSubmission])
-async def get_user_messages(
-    request: Request,
-    username: str = Depends(get_current_username),
-) -> list[MessageSubmission]:
-    key = request.app.state.key_manager.get_or_create_secret_key("message_hmac")
-    service_auth = inbox_request_digest(username, key)
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(
-                f"{SERVER_URL}/api/messages",
-                params={"username": username},
-                headers={"X-Service-Auth": service_auth},
-            )
-            response.raise_for_status()
-            messages = response.json()
-    except (httpx.HTTPError, ValueError) as error:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The message service is unavailable.",
-        ) from error
-    if not isinstance(messages, list):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The message service returned an invalid response.",
-        )
-    try:
-        return [MessageSubmission.model_validate(message) for message in messages]
-    except ValidationError as error:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The message service returned an invalid message.",
-        ) from error
-
-
 @router.post("/messages")
 async def send_message(
     message: MessageSubmission,
     request: Request,
-    db: AsyncSession = Depends(get_db),
     username: str = Depends(get_current_username),
 ):
     if message.sender != username:
@@ -229,42 +138,6 @@ async def send_message(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Message sender does not match the authenticated account.",
         )
-    if message.recipient == username:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Choose a different recipient.",
-        )
-
-    users_result = await db.execute(
-        select(User).where(
-            User.username.in_([username, message.recipient])
-        )
-    )
-    public_keys = {
-        user.username: user.public_key
-        for user in users_result.scalars()
-    }
-    if message.recipient not in public_keys:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="The recipient account does not exist.",
-        )
-    if not public_keys.get(username) or not public_keys.get(message.recipient):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Both users must register an encryption key before messaging.",
-        )
-    try:
-        for public_key in public_keys.values():
-            if not isinstance(public_key, str):
-                raise ValueError("A registered user key is missing.")
-            load_public_key(public_key.encode("ascii"))
-    except (UnicodeEncodeError, ValueError) as error:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A sender or recipient encryption key is invalid.",
-        ) from error
-
     connection = server_connections.get(username)
     if connection is None:
         raise HTTPException(

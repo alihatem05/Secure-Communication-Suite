@@ -8,7 +8,6 @@ class ChatMessageRecord(Base):
 
     id: Mapped[str] = mapped_column(String(100), primary_key=True)
     sender: Mapped[str] = mapped_column(String(40), nullable=False)
-    recipient: Mapped[str] = mapped_column(String(40), nullable=False)
     encrypted_payload: Mapped[str] = mapped_column(Text, nullable=False)
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

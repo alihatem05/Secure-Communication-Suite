@@ -16,7 +16,7 @@ from backend.chat.server_tcp import handle_client
 from backend.chat.crypto.key_manager import KeyManager
 
 
-def test_server_accepts_encrypted_direct_message_and_rejects_bad_hmac(tmp_path):
+def test_server_accepts_message_and_rejects_bad_hmac(tmp_path):
     async def run():
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with engine.begin() as connection:
@@ -44,12 +44,8 @@ def test_server_accepts_encrypted_direct_message_and_rejects_bad_hmac(tmp_path):
         message = {
             "id": "pipeline-message",
             "sender": "alice",
-            "recipient": "bob",
             "timestamp": timestamp,
-            "nonce": "A" * 16,
-            "ciphertext": "B" * 24,
-            "sender_encrypted_key": "C" * 512,
-            "recipient_encrypted_key": "D" * 512,
+            "text": "Message for the server",
         }
         metadata = {
             "type": "message",
@@ -85,13 +81,9 @@ def test_server_accepts_encrypted_direct_message_and_rejects_bad_hmac(tmp_path):
             record = await session.get(ChatMessageRecord, "pipeline-message")
             rejected = await session.get(ChatMessageRecord, "rejected-message")
         assert record is not None
-        assert record.recipient == "bob"
-        assert "B" * 24 not in record.encrypted_payload
+        assert message["text"] not in record.encrypted_payload
         assert decrypt_at_rest(record.encrypted_payload, storage_key) == {
-            "nonce": "A" * 16,
-            "ciphertext": "B" * 24,
-            "sender_encrypted_key": "C" * 512,
-            "recipient_encrypted_key": "D" * 512,
+            "text": message["text"],
         }
         assert rejected is None
 

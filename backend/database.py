@@ -21,16 +21,17 @@ async def init_db(engine: AsyncEngine, metadata: MetaData) -> None:
         await connection.run_sync(metadata.create_all)
 
 
-async def ensure_user_public_key_column(engine: AsyncEngine) -> None:
+async def remove_user_public_key_column(engine: AsyncEngine) -> None:
     async with engine.begin() as connection:
         columns = await connection.run_sync(
             lambda sync_connection: {
-                column["name"] for column in inspect(sync_connection).get_columns("users")
+                column["name"]
+                for column in inspect(sync_connection).get_columns("users")
             }
         )
-        if "public_key" not in columns:
+        if "public_key" in columns:
             await connection.exec_driver_sql(
-                "ALTER TABLE users ADD COLUMN public_key TEXT"
+                "ALTER TABLE users DROP COLUMN public_key"
             )
 
 
@@ -47,36 +48,37 @@ async def migrate_legacy_messages(engine: AsyncEngine, storage_key: bytes) -> No
                 for column in inspect(sync_connection).get_columns("chat_messages")
             }
         )
-        if "text" not in columns:
-            if "encrypted_payload" not in columns:
-                raise RuntimeError("The chat_messages table has an unsupported schema.")
-            return
-
-        if "recipient" not in columns:
-            await connection.exec_driver_sql(
-                "ALTER TABLE chat_messages ADD COLUMN recipient VARCHAR(40) NOT NULL DEFAULT ''"
-            )
         if "encrypted_payload" not in columns:
+            if "text" not in columns:
+                raise RuntimeError("The chat_messages table has an unsupported schema.")
             await connection.exec_driver_sql(
                 "ALTER TABLE chat_messages ADD COLUMN encrypted_payload TEXT"
             )
+            columns.add("encrypted_payload")
 
-        rows = await connection.execute(
-            text(
-                "SELECT id, text FROM chat_messages "
-                "WHERE encrypted_payload IS NULL"
-            )
-        )
-        for message_id, plaintext in rows:
-            payload = encrypt_at_rest({"legacy_text": plaintext}, storage_key)
-            await connection.execute(
+        if "text" in columns:
+            rows = await connection.execute(
                 text(
-                    "UPDATE chat_messages SET encrypted_payload = :payload "
-                    "WHERE id = :message_id"
-                ),
-                {"payload": payload, "message_id": message_id},
+                    "SELECT id, text FROM chat_messages "
+                    "WHERE encrypted_payload IS NULL"
+                )
             )
+            for message_id, plaintext in rows:
+                payload = encrypt_at_rest({"text": plaintext}, storage_key)
+                await connection.execute(
+                    text(
+                        "UPDATE chat_messages SET encrypted_payload = :payload "
+                        "WHERE id = :message_id"
+                    ),
+                    {"payload": payload, "message_id": message_id},
+                )
 
-        await connection.exec_driver_sql(
-            "ALTER TABLE chat_messages DROP COLUMN text"
-        )
+            await connection.exec_driver_sql(
+                "ALTER TABLE chat_messages DROP COLUMN text"
+            )
+            columns.remove("text")
+
+        if "recipient" in columns:
+            await connection.exec_driver_sql(
+                "ALTER TABLE chat_messages DROP COLUMN recipient"
+            )

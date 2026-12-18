@@ -1,15 +1,14 @@
 from datetime import timezone
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import or_, select
+from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from backend.chat.crypto.hashing import verify_inbox_request
 from backend.chat.crypto.rsa import serialize_public_key
 from backend.chat.crypto.storage import decrypt_at_rest, encrypt_at_rest
 from backend.chat.models.message import ChatMessageRecord
 from backend.chat.schemas.chat import ChatMessage
-from backend.database import get_db
 
 router = APIRouter()
 inbox_connections: set[WebSocket] = set()
@@ -24,20 +23,25 @@ async def get_crypto_public_key(request: Request) -> dict[str, str]:
     }
 
 
-def serialize_message(record: ChatMessageRecord, storage_key: bytes) -> ChatMessage:
+def serialize_message(
+    record: ChatMessageRecord,
+    storage_key: bytes,
+) -> ChatMessage | None:
     timestamp = record.timestamp
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     payload = decrypt_at_rest(record.encrypted_payload, storage_key)
-    return ChatMessage.model_validate(
-        {
+    if "text" not in payload and "legacy_text" in payload:
+        payload["text"] = payload.pop("legacy_text")
+    try:
+        return ChatMessage.model_validate({
             "id": record.id,
             "sender": record.sender,
-            "recipient": record.recipient,
             "timestamp": timestamp,
             **payload,
-        }
-    )
+        })
+    except ValidationError:
+        return None
 
 
 async def store_message(
@@ -51,17 +55,13 @@ async def store_message(
 
     encrypted_payload = encrypt_at_rest(
         {
-            "nonce": message.nonce,
-            "ciphertext": message.ciphertext,
-            "sender_encrypted_key": message.sender_encrypted_key,
-            "recipient_encrypted_key": message.recipient_encrypted_key,
+            "text": message.text,
         },
         storage_key,
     )
     statement = insert(ChatMessageRecord).values(
         id=message.id,
         sender=message.sender,
-        recipient=message.recipient,
         encrypted_payload=encrypted_payload,
         timestamp=timestamp,
     )
@@ -83,36 +83,6 @@ async def broadcast_message(message: ChatMessage):
             inbox_connections.discard(connection)
 
 
-@router.get("/api/messages", response_model=list[ChatMessage])
-async def get_messages(
-    request: Request,
-    username: str,
-    service_auth: str = Header(alias="X-Service-Auth"),
-    db: AsyncSession = Depends(get_db),
-) -> list[ChatMessage]:
-    hmac_key = request.app.state.key_manager.get_or_create_secret_key("message_hmac")
-    if not verify_inbox_request(username, service_auth, hmac_key):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Service authentication failed.",
-        )
-    result = await db.execute(
-        select(ChatMessageRecord)
-        .where(
-            ChatMessageRecord.recipient != "",
-            or_(
-                ChatMessageRecord.sender == username,
-                ChatMessageRecord.recipient == username,
-            )
-        )
-        .order_by(ChatMessageRecord.timestamp, ChatMessageRecord.id)
-    )
-    storage_key = request.app.state.message_storage_key
-    return [
-        serialize_message(record, storage_key) for record in result.scalars()
-    ]
-
-
 @router.websocket("/ws/inbox")
 async def inbox_websocket(websocket: WebSocket):
     await websocket.accept()
@@ -122,16 +92,16 @@ async def inbox_websocket(websocket: WebSocket):
         async with session_factory() as db:
             result = await db.execute(
                 select(ChatMessageRecord)
-                .where(ChatMessageRecord.recipient != "")
                 .order_by(ChatMessageRecord.timestamp, ChatMessageRecord.id)
             )
-            messages = [
-                serialize_message(
+            messages = []
+            for record in result.scalars():
+                message = serialize_message(
                     record,
                     websocket.app.state.message_storage_key,
                 )
-                for record in result.scalars()
-            ]
+                if message is not None:
+                    messages.append(message)
 
         await websocket.send_json(
             {
